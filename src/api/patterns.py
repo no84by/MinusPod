@@ -14,7 +14,8 @@ from config import (
 )
 from utils.constants import (is_show_promo_candidate, is_show_promo_category,
                              is_show_promo_pattern, sanitize_sponsor_label)
-from utils.markers import clip_merge_spans, find_marker_in_list, parse_ad_markers
+from utils.markers import (clip_merge_spans, find_marker_in_list, parse_ad_markers,
+                           recorded_member_spans)
 from utils.time import utc_now_iso, utc_now, parse_iso_datetime
 from sponsor_normalize import get_or_create_known_sponsor
 from audio_fingerprinter import AudioFingerprinter
@@ -1271,7 +1272,8 @@ def _handle_confirm_correction(
         # marker carries a reviewer proposal (e.g. reviewer_boundary_conflict).
         env_start, env_end = original_start, original_end
         held_marker = None
-        for m in _load_markers(db, slug, episode_id) or []:
+        markers = _load_markers(db, slug, episode_id) or []
+        for m in markers:
             if _matches_held_marker(m, original_start, original_end, 0.5):
                 held_marker = m
                 break
@@ -1318,6 +1320,7 @@ def _handle_confirm_correction(
             _maybe_rewrite_pattern_from_adjustment(
                 db, pattern_service, pattern_id, transcript,
                 original_start, original_end, adjusted_start, adjusted_end,
+                slug=slug, episode_id=episode_id, markers=markers,
             )
     else:
         transcript = transcript or db.get_transcript_for_timestamps(slug, episode_id)
@@ -1644,7 +1647,8 @@ def _store_show_read_fingerprint(db, slug, episode_id, pattern_id, start, end):
 
 def _maybe_rewrite_pattern_from_adjustment(
     db, pattern_service, pattern_id, transcript,
-    original_start, original_end, adjusted_start, adjusted_end,
+    original_start, original_end, adjusted_start, adjusted_end, *, slug=None, episode_id=None,
+    markers=None,
 ):
     """Reviewer-trim auto-update: when the reviewer narrows the bounds
     by at least `min_trim_threshold` seconds AND settings allow it,
@@ -1656,9 +1660,20 @@ def _maybe_rewrite_pattern_from_adjustment(
     every trimmed boundary lands within BOUNDARY_SNAP_TOLERANCE_S of a
     transcript segment edge. A mid-segment 20s+ trim is exactly the
     unanchored class that must not rewrite the pattern; it is logged and
-    skipped (the episode-local correction still applies).
+    skipped (the episode-local correction still applies). markers: the episode's
+    markers when the caller already loaded them.
     """
     try:
+        # A marker merged from several detections (patterns) says nothing about one template;
+        # a text and a fingerprint match of the same read are one detection.
+        if markers is None and slug and episode_id:
+            markers = _load_markers(db, slug, episode_id)
+        marker = find_marker_in_list(markers, original_start, original_end, 0.5) if markers else None
+        if marker and (marker.get('merged_distinct_ads') or len(
+                {m.get('pattern_id') for m in recorded_member_spans(marker)}
+                | set(marker.get('absorbed_show_pattern_ids') or [])) > 1):
+            logger.info(f"Pattern {pattern_id} rewrite skipped: the trimmed marker merges several detections")
+            return
         narrowed = (
             adjusted_start >= original_start
             and adjusted_end <= original_end
@@ -1685,10 +1700,16 @@ def _maybe_rewrite_pattern_from_adjustment(
                     f"tolerance {BOUNDARY_SNAP_TOLERANCE_S:.1f}s)"
                 )
                 return
+            # A trimmed show read is fingerprinted again for the span its template now covers.
+            pattern = db.get_ad_pattern_by_id(pattern_id)
+            refingerprint = ({'on_show_read_trimmed': lambda start, end: _fingerprint_show_read(
+                db, slug, episode_id, pattern_id, start, end)}
+                if pattern and is_show_promo_pattern(pattern) else {})
             rewritten = pattern_service.rewrite_pattern_from_bounds(
                 pattern_id, transcript,
                 original_start, original_end,
                 adjusted_start, adjusted_end,
+                **refingerprint,
             )
             if rewritten:
                 logger.info(
@@ -1729,6 +1750,7 @@ def _handle_adjust_correction(db, pattern_service, slug, episode_id, original_ad
         _maybe_rewrite_pattern_from_adjustment(
             db, pattern_service, pattern_id, transcript,
             original_start, original_end, adjusted_start, adjusted_end,
+            slug=slug, episode_id=episode_id,
         )
     elif adjusted_text and len(adjusted_text) >= 50:
         pattern_id, _ = _resolve_or_create_pattern_from_text(

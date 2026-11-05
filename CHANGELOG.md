@@ -25,6 +25,10 @@ release notes.
 
 - A trimmed confirm or adjust with no pattern id now judges and stores the
   trimmed span, not the detected one, for sponsor patterns too.
+- Confirm and reject on the episode page, the Detected ads editor included,
+  now send the marker's pattern, as the Patterns page does: a confirm
+  credits the matched pattern instead of learning the span again, and a
+  reject counts a false positive on it.
 
 ## [2.101.19] - 2026-11-04
 

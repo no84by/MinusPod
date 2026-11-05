@@ -1446,6 +1446,31 @@ def test_episode_markers_say_whether_a_confirm_teaches_the_show(temp_db, monkeyp
                      (100.5, 129.5): False, (101.0, 131.0): False}
 
 
+# ------------------------- a trim of a merged marker never rewrites a template
+
+def _trim_rewrite(db, marker_extra):
+    from api.patterns import _maybe_rewrite_pattern_from_adjustment
+    _seed(db)
+    pid = _sponsor_pattern(db)
+    db.update_ad_pattern(pid, text_template=f"{_HEAD} {ASK}")
+    db.save_episode_details(SLUG, EPISODE_ID, ad_markers=[
+        {'start': 100.0, 'end': 160.0, 'confidence': 0.9, 'was_cut': True,
+         'pattern_id': pid, **marker_extra}])
+    transcript = _vtt([(100.0, 122.0, _HEAD), (126.0, 158.0, ASK)])
+    _maybe_rewrite_pattern_from_adjustment(
+        db, PatternService(db), pid, transcript, 100.0, 160.0, 124.0, 160.0,
+        slug=SLUG, episode_id=EPISODE_ID)
+    return db.get_ad_pattern_by_id(pid)['text_template']
+
+
+def test_a_trim_of_a_single_match_still_rewrites_its_pattern(temp_db):
+    assert _trim_rewrite(temp_db, {}) == ASK
+
+
+def test_a_trim_of_a_merged_marker_leaves_the_pattern_unchanged(temp_db):
+    assert _trim_rewrite(temp_db, {'merged_distinct_ads': True}) == f"{_HEAD} {ASK}"
+
+
 # ------------------------------- QA retest: two reads, wording, already learned
 
 _BETWEEN = ' '.join(_TALK_AFTER[:5])
@@ -1629,6 +1654,21 @@ def test_a_show_read_without_a_retained_original_stays_text_only(temp_db, finger
     assert temp_db.get_audio_fingerprint(pid) is None
 
 
+def test_a_trim_of_a_show_read_refreshes_its_fingerprint(temp_db, fingerprints):
+    from api.patterns import _maybe_rewrite_pattern_from_adjustment
+    _seed(temp_db)
+    original = _retain_original(temp_db)
+    pid, _ = _confirm(temp_db, f"{_HEAD} {ASK}", 'interaction', start=100.0, end=140.0)
+    temp_db.set_setting('min_trim_threshold', '5')
+    transcript = _vtt([(100.0, 108.0, _HEAD), (111.0, 139.0, ASK)])
+    _maybe_rewrite_pattern_from_adjustment(
+        temp_db, PatternService(temp_db), pid, transcript, 100.0, 140.0, 110.0, 140.0,
+        slug=SLUG, episode_id=EPISODE_ID)
+    assert temp_db.get_ad_pattern_by_id(pid)['text_template'] == ASK
+    assert fingerprints[-1] == (pid, original, 110.0, 140.0)
+    assert temp_db.get_audio_fingerprint(pid)['duration'] == pytest.approx(30.0)
+
+
 def _fingerprint_detector(db, pid, start, end):
     from audio_fingerprinter import FingerprintMatch
     detector = AdDetector(api_key='test-key')
@@ -1701,6 +1741,52 @@ def test_a_text_and_fingerprint_match_of_one_read_stay_a_reviewer_skipping_show_
             'pattern_id': 1, 'show_promo': True, 'category': 'interaction', 'reason': 'Pattern #1'}]
     [m] = detector._merge_detection_results(ads)
     assert _skips_reviewer(m)
+
+
+def test_a_head_only_trim_stores_the_span_the_template_still_covers(temp_db, fingerprints):
+    """The tail slice does not match the template, so only the head is spliced: the
+    stored duration and fingerprint keep the original end."""
+    from api.patterns import _maybe_rewrite_pattern_from_adjustment
+    _seed(temp_db)
+    original = _retain_original(temp_db)
+    pid, _ = _confirm(temp_db, f"{_HEAD} {ASK}", 'interaction', start=100.0, end=140.0)
+    temp_db.set_setting('min_trim_threshold', '5')
+    transcript = _vtt([(100.0, 108.0, _HEAD), (111.0, 136.0, ASK),
+                       (137.0, 140.0, 'Some words that are not in the template at all.')])
+    _maybe_rewrite_pattern_from_adjustment(
+        temp_db, PatternService(temp_db), pid, transcript, 100.0, 140.0, 110.0, 136.5,
+        slug=SLUG, episode_id=EPISODE_ID)
+    row = temp_db.get_ad_pattern_by_id(pid)
+    assert row['text_template'] == ASK
+    assert row['avg_duration'] == pytest.approx(30.0)
+    assert fingerprints[-1] == (pid, original, 110.0, 140.0)
+
+
+def test_a_trim_of_a_text_and_fingerprint_marker_of_one_read_rewrites_it(temp_db):
+    from api.patterns import _maybe_rewrite_pattern_from_adjustment
+    _seed(temp_db)
+    pid = _show_pattern(temp_db, f"{_HEAD} {ASK}", 40.0)
+    temp_db.set_setting('min_trim_threshold', '5')
+    marker = {'start': 100.0, 'end': 140.0, 'pattern_id': pid, 'show_promo': True,
+              'detection_stage': 'text_pattern', 'merged_member_spans': [
+                  {'start': 100.0, 'end': 140.0, 'stage': 'text_pattern', 'pattern_id': pid},
+                  {'start': 100.0, 'end': 140.0, 'stage': 'fingerprint', 'pattern_id': pid}],
+              'merged_protected_start': 100.0, 'merged_protected_end': 140.0}
+    transcript = _vtt([(100.0, 108.0, _HEAD), (111.0, 139.0, ASK)])
+    _maybe_rewrite_pattern_from_adjustment(
+        temp_db, PatternService(temp_db), pid, transcript, 100.0, 140.0, 110.0, 140.0,
+        slug=SLUG, episode_id=EPISODE_ID, markers=[marker])
+    assert temp_db.get_ad_pattern_by_id(pid)['text_template'] == ASK
+
+
+def test_a_malformed_marker_skips_the_rewrite_without_failing(temp_db):
+    from api.patterns import _maybe_rewrite_pattern_from_adjustment
+    _seed(temp_db)
+    pid = _show_pattern(temp_db, f"{_HEAD} {ASK}", 40.0)
+    _maybe_rewrite_pattern_from_adjustment(
+        temp_db, PatternService(temp_db), pid, 'x', 100.0, 140.0, 110.0, 140.0,
+        slug=SLUG, episode_id=EPISODE_ID, markers=[None])
+    assert temp_db.get_ad_pattern_by_id(pid)['text_template'] == f"{_HEAD} {ASK}"
 
 
 def test_a_fingerprint_failure_never_fails_the_confirm(temp_db, monkeypatch):

@@ -137,12 +137,14 @@ function proposalOverlaps(seg: AdSegment): seg is ProposedAdSegment {
 
 // Row-identity payload the corrections API keys on. One builder so the
 // reason coercion stays consistent across the modal and the row buttons.
+// The pattern id lets a confirm credit the pattern and a reject count a false positive on it.
 function toOriginalAd(segment: AdSegment) {
   return {
     start: segment.start,
     end: segment.end,
     confidence: segment.confidence,
     reason: segment.reason || '',
+    pattern_id: segment.pattern_id ?? undefined,
   };
 }
 
@@ -673,7 +675,7 @@ function EpisodeDetail() {
       sponsor: marker.sponsor,
       category: marker.category ?? null,
       action_applied: marker.actionApplied ?? null,
-      pattern_id: undefined,
+      pattern_id: marker.pattern_id ?? undefined,
       detection_stage: marker.detection_stage || 'first_pass',
     }));
   }, [adMarkers]);
@@ -1617,7 +1619,7 @@ function EpisodeDetail() {
               reason: seg.reason || '',
               confidence: seg.confidence,
               detectionStage: seg.detection_stage || 'first_pass',
-              patternId: null,
+              patternId: seg.pattern_id ?? null,
               correctedBounds:
                 proposalOverlaps(seg)
                   ? { start: seg.reviewer_proposed_start, end: seg.reviewer_proposed_end }

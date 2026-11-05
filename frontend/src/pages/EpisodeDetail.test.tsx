@@ -29,11 +29,14 @@ vi.mock('react-router', () => ({
 
 // Stub heavy child components that are not under test.
 vi.mock('../components/AdEditor', () => ({
-  default: ({ detectedAds }: { detectedAds: Array<{ category?: string | null; action_applied?: string | null }> }) => (
+  default: ({ detectedAds }: {
+    detectedAds: Array<{ category?: string | null; action_applied?: string | null; pattern_id?: number }>;
+  }) => (
     <div
       data-testid="ad-editor"
       data-category={detectedAds[0]?.category ?? ''}
       data-action-applied={detectedAds[0]?.action_applied ?? ''}
+      data-pattern-id={detectedAds[0]?.pattern_id ?? ''}
     />
   ),
 }));
@@ -322,6 +325,24 @@ describe('Held for review: Approve and recut (hasOriginalAudio=true)', () => {
     });
     const [, , payload] = mockSubmitCorrection.mock.calls[0] as [string, string, { type: string }];
     expect(payload.type).toBe('confirm');
+  });
+
+  it('rejecting a pattern-matched held marker names its pattern', async () => {
+    // The server counts the false positive on that pattern, as from the Patterns page.
+    const user = userEvent.setup();
+    renderDetail(makeEpisode({
+      hasOriginalAudio: true,
+      pendingReviewMarkers: [{ ...heldMarker, pattern_id: 7 }],
+    }));
+    await waitFor(() => {
+      expect(screen.getByTestId('dismiss-0')).toBeDefined();
+    });
+    await user.click(screen.getByTestId('dismiss-0'));
+    await waitFor(() => expect(mockSubmitCorrection).toHaveBeenCalledTimes(1));
+    const [, , payload] = mockSubmitCorrection.mock.calls[0] as
+      [string, string, { type: string; original_ad: { pattern_id?: number } }];
+    expect(payload.type).toBe('reject');
+    expect(payload.original_ad.pattern_id).toBe(7);
   });
 
   it('calls reprocessEpisode with mode=recut', async () => {
@@ -1472,6 +1493,18 @@ describe('AdEditor detected marker metadata', () => {
     expect(editor.getAttribute('data-category')).toBe('cross_promo');
     expect(editor.getAttribute('data-action-applied')).toBe('beep');
   });
+
+  it('passes the marker pattern so the editor confirm and Not ad name it', async () => {
+    // Without it a reject from the editor never counts a false positive on the pattern.
+    const user = userEvent.setup();
+    renderDetail(makeEpisode({
+      pendingReviewMarkers: [],
+      transcript: 'available',
+      adMarkers: [{ start: 10, end: 40, confidence: 0.9, category: 'interaction', pattern_id: 7 }],
+    }));
+    await user.click(await screen.findByRole('button', { name: 'Edit ads' }));
+    expect(screen.getByTestId('ad-editor').getAttribute('data-pattern-id')).toBe('7');
+  });
 });
 
 describe('Segment category chips (#565)', () => {
@@ -1544,6 +1577,26 @@ describe('Segment category chips (#565)', () => {
     expect(await screen.findByText('Detections not cut (3)')).not.toBeNull();
     await waitFor(() => expect(screen.getAllByTestId('teach-show-hint')).toHaveLength(1));
     expect(screen.getByTestId('teach-show-hint').textContent).toMatch(/teaches this show/i);
+  });
+
+  it('confirming a pattern-matched Detections not cut row names its pattern', async () => {
+    // Without the id the server learns the span again as a second pattern.
+    const user = userEvent.setup();
+    mockSubmitCorrection.mockReset();
+    mockSubmitCorrection.mockResolvedValue({});
+    renderDetail(makeEpisode({
+      pendingReviewMarkers: [],
+      rejectedAdMarkers: [{
+        start: 100, end: 130, confidence: 0.9, category: 'interaction', pattern_id: 7,
+      }],
+    }));
+    expect(await screen.findByText('Detections not cut (1)')).not.toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Confirm interaction' }));
+    await waitFor(() => expect(mockSubmitCorrection).toHaveBeenCalledTimes(1));
+    const [, , payload] = mockSubmitCorrection.mock.calls[0] as
+      [string, string, { type: string; original_ad: { pattern_id?: number } }];
+    expect(payload.type).toBe('confirm');
+    expect(payload.original_ad.pattern_id).toBe(7);
   });
 
   it('names the detection a carved fragment came from', async () => {
