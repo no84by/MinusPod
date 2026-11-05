@@ -146,6 +146,15 @@ function toOriginalAd(segment: AdSegment) {
   };
 }
 
+// Under a Confirm button, when the server says confirming as is will teach this show.
+function TeachShowHint({ segment }: { segment: AdSegment }) {
+  return segment.teachesShow ? (
+    <p className="text-xs text-muted-foreground mt-2" data-testid="teach-show-hint">
+      Confirming teaches this show to cut this read automatically in later episodes.
+    </p>
+  ) : null;
+}
+
 // This row is one piece of a detection the render split.
 function CarvedFromHint({ segment }: { segment: AdSegment }) {
   if (!segment.carved_from) return null;
@@ -1811,6 +1820,9 @@ function EpisodeDetail() {
                     </p>
                   )}
                   {!correction && !segment.approved && (
+                    <TeachShowHint segment={segment} />
+                  )}
+                  {!correction && !segment.approved && (
                     <div className="flex flex-col sm:flex-row gap-2 mt-3">
                       <button
                         onClick={() => {
@@ -2009,6 +2021,9 @@ function EpisodeDetail() {
                         >
                           {segment.reason}
                         </ExpandableText>
+                      )}
+                      {!correction && (
+                        <TeachShowHint segment={segment} />
                       )}
                       {!correction && (
                         <div className="flex flex-col sm:flex-row gap-2 mt-3">

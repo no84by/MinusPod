@@ -1,10 +1,12 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AdReviewModal, { type AdReviewItem } from './AdReviewModal';
+import { getSettings } from '../api/settings';
 
 const mockReprocess = vi.fn();
+const mockCheckRuns = vi.fn();
 
 vi.mock('wavesurfer.js', () => ({
   default: { create: vi.fn(() => ({ on: vi.fn(), destroy: vi.fn() })) },
@@ -18,6 +20,23 @@ vi.mock('wavesurfer.js/dist/plugins/regions.esm.js', () => ({
 }));
 vi.mock('./ad-editor/usePeaks', () => ({
   usePeaks: () => ({ peaks: [0.2, 0.5, 0.3], peakResolutionMs: 100, peaksError: null }),
+}));
+vi.mock('../api/settings', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/settings')>()),
+  getSettings: vi.fn().mockResolvedValue({
+    showPromoRules: {
+      floors: {
+        interaction: { seconds: 20, chars: 150 },
+        self_promo: { seconds: 20, chars: 150 },
+        cross_promo: { seconds: 30, chars: 225 },
+      },
+      maxSeconds: 120,
+    },
+  }),
+}));
+vi.mock('../api/patterns', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/patterns')>()),
+  checkCreateRuns: (...a: unknown[]) => mockCheckRuns(...a),
 }));
 vi.mock('../api/sponsors', () => ({
   getSponsors: vi.fn().mockResolvedValue([]),
@@ -82,6 +101,26 @@ vi.mock('./ad-editor/TextSelectionPanel', () => ({
       >
         keep only saved run
       </button>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => updateRuns([
+          { start: 100, end: 130, text: 'a'.repeat(200) },
+          { start: 200, end: 230, text: 'b'.repeat(200) },
+        ])}
+      >
+        set two long runs
+      </button>
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => updateRuns([
+          { start: 100, end: 130, text: 'a'.repeat(200) },
+          { start: 200, end: 210, text: 'b'.repeat(200) },
+        ])}
+      >
+        set one long and one short-duration run
+      </button>
       <button type="button" aria-label="Remove span 0:10.0 to 0:20.0" disabled={disabled} />
     </div>
     );
@@ -139,6 +178,7 @@ function renderModal(over: Partial<React.ComponentProps<typeof AdReviewModal>> =
 beforeEach(() => {
   vi.clearAllMocks();
   mockReprocess.mockResolvedValue({});
+  mockCheckRuns.mockResolvedValue(undefined);
 });
 
 describe('AdReviewModal category hint', () => {
@@ -490,5 +530,108 @@ describe('AdReviewModal multi-span create', () => {
     expect(screen.getByText(/0:30\.0 - 0:40\.0: Could not save/)).toBeTruthy();
     expect(onCreateDone).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe('AdReviewModal manual create without a sponsor', () => {
+  const blank = { ...ITEM, sponsor: '' };
+
+  async function openTextMode(
+    onCreate: NonNullable<React.ComponentProps<typeof AdReviewModal>['onCreate']>, button = 'set two long runs') {
+    renderModal({ mode: 'create', onCreate, item: blank });
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'By text' }));
+    await user.click(screen.getByRole('button', { name: button }));
+    await waitFor(() => expect(getSettings).toHaveBeenCalled());
+    await act(async () => {});
+    return user;
+  }
+
+  it('needs a sponsor unless the category is interaction, self-promo or cross-promo', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const user = await openTextMode(onCreate);
+    const mark = screen.getByRole('button', { name: 'Mark ad (2 spans)' }) as HTMLButtonElement;
+    expect(mark.disabled).toBe(true);
+
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'sponsor');
+    expect(mark.disabled).toBe(true);
+
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'interaction');
+    expect(mark.disabled).toBe(false);
+    await user.click(mark);
+    await waitFor(() => expect(onCreate).toHaveBeenCalledTimes(2));
+    expect(onCreate.mock.calls[0][0]).toMatchObject({
+      sponsor: '', category: 'interaction', scope: 'podcast',
+    });
+  });
+
+  it('is limited to this podcast: the global option is off and explained', async () => {
+    const user = await openTextMode(vi.fn().mockResolvedValue(undefined));
+    const global = screen.getByRole('checkbox', { name: /Apply across all podcasts/ }) as HTMLInputElement;
+    await user.click(global);                                  // global with a sponsor is allowed
+    expect(global.checked).toBe(true);
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'self_promo');
+    expect(global.disabled).toBe(true);
+    expect(global.checked).toBe(false);
+    expect(screen.getByText(/learned for this show only/i)).toBeTruthy();
+  });
+
+  it('checks every span against the floors before creating any', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const user = await openTextMode(onCreate, 'set one long and one short-duration run');
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'interaction');
+    const mark = screen.getByRole('button', { name: 'Mark ad (2 spans)' }) as HTMLButtonElement;
+    expect(mark.disabled).toBe(true);
+    expect(screen.getByText(/at least 20 seconds/i)).toBeTruthy();
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('applies the cross-promo floor, which is stricter', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const user = await openTextMode(onCreate, 'set two valid runs');
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'cross_promo');
+    expect((screen.getByRole('button', { name: 'Mark ad (2 spans)' }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText(/at least 30 seconds/i)).toBeTruthy();
+  });
+
+  it('counts template characters against the show floor and says when both floors fail', async () => {
+    renderModal({ mode: 'create', onCreate: vi.fn(), item: blank, episodeDuration: 10 });
+    const user = userEvent.setup();
+    await waitFor(() => expect(getSettings).toHaveBeenCalled());
+    await act(async () => {});
+    await user.type(screen.getByLabelText(/Text template/), 'a'.repeat(92));
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'interaction');
+    expect(screen.getByText(/92 \/ 150 chars min/)).toBeTruthy();
+    expect(screen.getByText(/at least 20 seconds/i)).toBeTruthy();
+    expect(screen.getByText(/at least 150 characters/i)).toBeTruthy();
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true);
+
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'cross_promo');
+    expect(screen.getByText(/92 \/ 225 chars min/)).toBeTruthy();
+    expect(screen.getByText(/at least 225 characters/i)).toBeTruthy();
+
+    await user.type(screen.getByLabelText(/Sponsor name/), 'Acme');
+    expect(screen.getByText(/92 \/ 50 chars min/)).toBeTruthy();
+  });
+
+  it('creates no span when the server refuses any of them, and says which and why', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    mockCheckRuns.mockRejectedValue(new Error('Span 2 (30-40s): duration 10.0s is below the 20s floor'));
+    const user = await openTextMode(onCreate);
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'interaction');
+    await user.click(screen.getByRole('button', { name: 'Mark ad (2 spans)' }));
+    expect(await screen.findByText(/Span 2 \(30-40s\): duration 10.0s is below the 20s floor/)).toBeTruthy();
+    expect(mockCheckRuns).toHaveBeenCalledWith('example-podcast', 'a1b2c3d4e5f6',
+      expect.objectContaining({ sponsor: '', category: 'interaction' }),
+      [expect.objectContaining({ start: 100, end: 130 }), expect.objectContaining({ start: 200, end: 230 })]);
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('keeps the sponsor path unchanged: a sponsor needs no floors', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    const user = await openTextMode(onCreate, 'set two valid runs');
+    await user.type(screen.getByLabelText(/Sponsor name/), 'Acme');
+    await user.selectOptions(screen.getByLabelText(/^Category/), 'interaction');
+    expect((screen.getByRole('button', { name: 'Mark ad (2 spans)' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });

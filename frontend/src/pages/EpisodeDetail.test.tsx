@@ -635,6 +635,35 @@ describe('Held for review: confirm label names the category', () => {
     expect(screen.getByTestId('approve-recut-0').textContent).toBe('Confirm interaction');
     expect(screen.getByTestId('approve-recut-1').textContent).toBe('Confirm');
   });
+
+  it('says confirming teaches the show only where the server says it will', async () => {
+    const promo = { ...heldMarker, start: 100, end: 130, category: 'interaction' as const };
+    renderDetail(makeEpisode({
+      hasOriginalAudio: true,
+      pendingReviewMarkers: [
+        { ...promo, teachesShow: true },
+        { ...promo, start: 200, end: 230, sponsor: 'Example Sponsor', teachesShow: true },
+        { ...promo, start: 300, end: 310, teachesShow: false },
+        { ...promo, start: 400, end: 430 },
+      ],
+    }));
+    await waitFor(() => {
+      expect(screen.getByTestId('approve-recut-0')).toBeDefined();
+    });
+    expect(screen.getAllByTestId('teach-show-hint')).toHaveLength(2);
+  });
+
+  it('does not fetch settings for the hint when the transcript gate is closed', async () => {
+    vi.mocked(getSettings).mockClear();
+    renderDetail(makeEpisode({
+      hasOriginalAudio: true, transcriptVttAvailable: false,
+      pendingReviewMarkers: [{ ...heldMarker, category: 'interaction' as const, teachesShow: true }],
+    }));
+    await waitFor(() => {
+      expect(screen.getByTestId('teach-show-hint')).toBeDefined();
+    });
+    expect(getSettings).not.toHaveBeenCalled();
+  });
 });
 
 describe('Held for review: per-action error isolation', () => {
@@ -1501,6 +1530,20 @@ describe('Segment category chips (#565)', () => {
     expect(await screen.findByText('Detections not cut (1)')).not.toBeNull();
     expect(screen.getByText('Interaction')).not.toBeNull();
     expect(screen.getByText('Kept')).not.toBeNull();
+  });
+
+  it('says confirming teaches the show on a Detections not cut row the server marks', async () => {
+    renderDetail(makeEpisode({
+      pendingReviewMarkers: [],
+      rejectedAdMarkers: [
+        { start: 100, end: 130, confidence: 0.4, category: 'interaction', teachesShow: true },
+        { start: 300, end: 310, confidence: 0.4, category: 'interaction', teachesShow: false },
+        { start: 400, end: 430, confidence: 0.4, category: 'sponsor' },
+      ],
+    }));
+    expect(await screen.findByText('Detections not cut (3)')).not.toBeNull();
+    await waitFor(() => expect(screen.getAllByTestId('teach-show-hint')).toHaveLength(1));
+    expect(screen.getByTestId('teach-show-hint').textContent).toMatch(/teaches this show/i);
   });
 
   it('names the detection a carved fragment came from', async () => {

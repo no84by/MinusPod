@@ -24,7 +24,7 @@ import { PatternImportDialog } from '../components/PatternImportDialog';
 import { PatternExportDialog } from '../components/PatternExportDialog';
 import { formatDate } from '../utils/format';
 import {
-  SEGMENT_CATEGORY_FILTER_OPTIONS, UNSET_CATEGORY,
+  SEGMENT_CATEGORY_FILTER_OPTIONS, UNSET_CATEGORY, patternSponsorLabel,
 } from '../utils/segmentCategory';
 import AdReviewTab from './patterns/AdReviewTab';
 import DetectedAdsTab from './patterns/DetectedAdsTab';
@@ -46,7 +46,7 @@ import { pageHeader, pageTitle } from '../components/pageStyles';
 import { tableActionBtn } from '../components/rowActionStyles';
 
 type ScopeFilter = 'all' | 'global' | 'network' | 'podcast';
-type OriginFilter = 'all' | 'auto' | 'user';
+type OriginFilter = 'all' | 'auto' | 'user' | 'show';
 type SourceFilter = 'all' | 'local' | 'community' | 'imported';
 type PatternsTab = 'patterns' | 'ad-review' | 'detected-ads' | 'cleanup' | 'sponsors';
 const OTHER_TABS: readonly string[] = ['ad-review', 'detected-ads', 'cleanup', 'sponsors'];
@@ -54,7 +54,7 @@ const SORT_FIELDS: readonly (keyof AdPattern)[] = [
   'id', 'scope', 'sponsor', 'confirmation_count', 'false_positive_count', 'created_at', 'last_matched_at',
 ];
 const SCOPE_FILTERS: readonly ScopeFilter[] = ['all', 'global', 'network', 'podcast'];
-const ORIGIN_FILTERS: readonly OriginFilter[] = ['all', 'auto', 'user'];
+const ORIGIN_FILTERS: readonly OriginFilter[] = ['all', 'auto', 'user', 'show'];
 const SOURCE_FILTERS: readonly SourceFilter[] = ['all', 'local', 'community', 'imported'];
 
 // Page, filters, search and sort live in the URL so Back and reload return to the same place.
@@ -176,7 +176,8 @@ function PatternsPage() {
   const sortedPatterns = useMemo(() => {
     const filtered = patterns?.filter(pattern => {
       if (originFilter === 'user' && pattern.created_by !== 'user') return false;
-      if (originFilter === 'auto' && pattern.created_by === 'user') return false;
+      if (originFilter === 'auto' && (pattern.created_by === 'user' || pattern.is_show_promo)) return false;
+      if (originFilter === 'show' && !pattern.is_show_promo) return false;
       if (categoryFilter === UNSET_CATEGORY && pattern.category) return false;
       if (categoryFilter && categoryFilter !== UNSET_CATEGORY
           && pattern.category !== categoryFilter) return false;
@@ -298,13 +299,14 @@ function PatternsPage() {
 
       {/* Stats Summary */}
       {stats && (
-        <section aria-label="Pattern statistics" className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-4 mb-6">
+        <section aria-label="Pattern statistics" className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-4 mb-6">
           <StatTile label="Total" value={stats.total} />
           <StatTile label="Active" value={stats.active} tone="success" />
           <StatTile label="Global" value={stats.by_scope.global} />
           <StatTile label="Network" value={stats.by_scope.network} />
           <StatTile label="Podcast" value={stats.by_scope.podcast} />
           <StatTile label="Unknown sponsor" value={stats.no_sponsor} tone={stats.no_sponsor > 0 ? 'warning' : 'default'} />
+          <StatTile label="Show promos" value={stats.show_promo ?? 0} />
           <StatTile label="High false positives" value={stats.high_false_positive_count}
             tone={stats.high_false_positive_count > 0 ? 'destructive' : 'default'} />
         </section>
@@ -344,6 +346,7 @@ function PatternsPage() {
               <option value="all">All</option>
               <option value="auto">Auto</option>
               <option value="user">Manual</option>
+              <option value="show">Show</option>
             </select>
           </div>
 
@@ -446,7 +449,7 @@ function PatternsPage() {
               </div>
             )}
             <div className="text-sm font-medium text-foreground mb-1">
-              {pattern.sponsor || '(Unknown)'}
+              {patternSponsorLabel(pattern)}
             </div>
             {pattern.text_template && (
               <div className="text-xs text-muted-foreground truncate mb-3">
@@ -542,7 +545,7 @@ function PatternsPage() {
                   </td>
                   <td className={`${td} overflow-hidden`}>
                     <div className="text-sm font-medium text-foreground truncate">
-                      {pattern.sponsor || '(Unknown)'}
+                      {patternSponsorLabel(pattern)}
                     </div>
                     {pattern.text_template && (
                       <div className="text-xs text-muted-foreground truncate">

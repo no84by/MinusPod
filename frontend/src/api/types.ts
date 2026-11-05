@@ -717,6 +717,10 @@ export interface AdSegment {
   // What kind of content this span is (issue #565). Unset when no stage
   // classified it; the UI shows Uncategorized.
   category?: SegmentCategory;
+  // Pattern this marker matched or was learned into, when it has one.
+  pattern_id?: number | null;
+  // Server-decided, held and not-cut rows: confirming as is would learn a show pattern.
+  teachesShow?: boolean;
   // What the resolved segment-action map did with this marker's category.
   // Null when the marker predates the feature or the action never resolved.
   actionApplied?: SegmentAction | null;
@@ -891,7 +895,15 @@ export const WHISPER_BACKENDS = {
   PARAKEET: 'parakeet' as const,
 };
 
+// Show-pattern floors and maximum as the server applies them.
+export interface ShowPromoRules {
+  floors: Record<string, { seconds: number; chars: number }>;
+  maxSeconds: number;
+}
+
 export interface Settings {
+  // Read-only; present on GET /settings only.
+  showPromoRules?: ShowPromoRules;
   systemPrompt: SettingValue;
   verificationPrompt: SettingValue;
   reviewPrompt: SettingValue;

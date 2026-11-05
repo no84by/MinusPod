@@ -1,3 +1,5 @@
+import type { ShowPromoRules } from '../api/types';
+
 // Segment categories and actions (issue #565). Mirrors
 // config.SEGMENT_CATEGORIES / SEGMENT_ACTIONS as the single frontend source
 // of truth for labels, so the matrix, overrides, and episode chips agree.
@@ -56,6 +58,53 @@ export function rejectLabel(category?: string | null): string {
     return 'Not ad';
   }
   return 'Keep';
+}
+
+// Show patterns: the server sends the rules (ShowPromoRules); nothing here repeats them.
+export function showPromoFloor(
+  rules: ShowPromoRules | undefined, category?: string | null,
+): ShowPromoRules['floors'][string] | undefined {
+  return rules && category && category in rules.floors ? rules.floors[category] : undefined;
+}
+
+export function isShowPromoCategory(
+  rules: ShowPromoRules | undefined, category?: string | null,
+): boolean {
+  return showPromoFloor(rules, category) !== undefined;
+}
+
+// A show pattern names its show where a sponsor goes, instead of reading as a defect.
+export function patternSponsorLabel(pattern: {
+  sponsor?: string | null; is_show_promo?: boolean; podcast_name?: string | null;
+}): string {
+  if (pattern.sponsor) {
+    return pattern.sponsor;
+  }
+  return pattern.is_show_promo ? (pattern.podcast_name || 'This show') : '(Unknown)';
+}
+
+// Why a span cannot become a show pattern, every failed rule (none also while rules are unknown).
+export function showPromoSpanProblems(
+  rules: ShowPromoRules | undefined, category: string | null | undefined,
+  seconds: number, chars: number,
+): string[] {
+  const floor = showPromoFloor(rules, category);
+  if (!rules || !category || !floor) {
+    return [];
+  }
+  const label = (SEGMENT_CATEGORY_LABELS[category as SegmentCategory] ?? category).toLowerCase();
+  const read = `${/^[aeiou]/.test(label) ? 'An' : 'A'} ${label} read`;
+  const problems = [];
+  if (seconds < floor.seconds) {
+    problems.push(`${read} must run at least ${floor.seconds} seconds to be learned for this show.`);
+  }
+  if (seconds > rules.maxSeconds) {
+    problems.push(`${read} can run at most ${rules.maxSeconds} seconds to be learned for this show.`);
+  }
+  if (chars < floor.chars) {
+    problems.push(`${read} needs at least ${floor.chars} characters of text to be learned for this show.`);
+  }
+  return problems;
 }
 
 export type SegmentAction = 'remove' | 'beep' | 'keep' | 'mark';

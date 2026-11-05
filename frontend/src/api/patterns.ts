@@ -44,6 +44,8 @@ export interface AdPattern {
   created_from_episode_id: string | null;
   is_active: boolean;
   can_split: boolean;
+  // Server-decided: a sponsorless read learned for one show.
+  is_show_promo?: boolean;
   disabled_at: string | null;
   disabled_reason: string | null;
   created_by?: string | null;
@@ -124,6 +126,8 @@ export interface PatternStats {
     podcast: number;
   };
   no_sponsor: number;
+  // Learned show reads, sponsorless by design and not counted in no_sponsor.
+  show_promo?: number;
   never_matched: number;
   stale_count: number;
   high_false_positive_count: number;
@@ -209,6 +213,20 @@ export async function submitCorrection(
   await apiRequest(`/episodes/${slug}/${episodeId}/corrections`, {
     method: 'POST',
     body: correction,
+  });
+}
+
+// Has the server check every span of a multi-span Mark ad before any is created; rejects
+// with the first refused span and its reason.
+export async function checkCreateRuns(
+  slug: string,
+  episodeId: string,
+  shared: Pick<PatternCorrection, 'sponsor' | 'scope' | 'reason' | 'category'>,
+  runs: Array<{ start: number; end: number; text_template: string }>,
+): Promise<void> {
+  await apiRequest(`/episodes/${slug}/${episodeId}/corrections`, {
+    method: 'POST',
+    body: { type: 'create', ...shared, check_runs: runs },
   });
 }
 

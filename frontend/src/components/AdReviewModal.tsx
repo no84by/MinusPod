@@ -8,6 +8,8 @@ import CloseButton from './CloseButton';
 import WaveSurfer from 'wavesurfer.js';
 import RegionsPlugin from 'wavesurfer.js/dist/plugins/regions.esm.js';
 import { getTranscriptSpan } from '../api/feeds';
+import { getErrorMessage } from '../api/client';
+import { checkCreateRuns } from '../api/patterns';
 import { startEpisodeRecut } from '../pages/patterns/useDetectionCorrections';
 import { getSponsors } from '../api/sponsors';
 import SplitMarkerModal from './SplitMarkerModal';
@@ -29,12 +31,15 @@ import {
   savePlayWhileDragging,
 } from '../utils/adReviewHelpers';
 import Checkbox from './Checkbox';
+import { useShowPromoRules } from '../hooks/useShowPromoRules';
 import {
   SEGMENT_CATEGORIES,
   SEGMENT_CATEGORY_DESCRIPTIONS,
   SEGMENT_CATEGORY_LABELS,
   isKeepLike,
   rejectLabel,
+  showPromoFloor,
+  showPromoSpanProblems,
   type SegmentCategory,
 } from '../utils/segmentCategory';
 import { btnBase, btnPrimary, btnOutline, btnDestructive } from './buttonStyles';
@@ -308,6 +313,7 @@ function AdReviewModal({
   const [runs, setRuns] = useState<TextRun[]>([]);
   const [runStatusByKey, setRunStatusByKey] = useState(() => new Map<string, RunStatus>());
   const [multiSubmitting, setMultiSubmitting] = useState(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
   // React-recommended "adjust state when a prop changes without an effect"
   // (see matchSearchKey/currentMatch in TextSelectionPanel): reset during
   // render instead of in a useEffect, which would cascade an extra render.
@@ -335,15 +341,52 @@ function AdReviewModal({
     ? orderedRuns.find((r) => r.text.trim().length < 50)
     : undefined;
 
+  // A sponsorless show read: check the server's floors so Save never starts a refused create.
+  const showPromoRules = useShowPromoRules();
+  const showFloor = sponsorInput.trim() ? undefined : showPromoFloor(showPromoRules, categoryInput);
+  const showPromoCreate = showFloor !== undefined;
+  const effectiveScope = showPromoCreate ? 'podcast' : scopeInput;
+  const showPromoProblems = useMemo(() => {
+    if (!showPromoCreate) return [];
+    const spans = isMultiSpan
+      ? orderedRuns.map((r) => ({ seconds: r.end - r.start, chars: r.text.trim().length }))
+      : [{ seconds: adEnd - adStart, chars: textTemplateInput.trim().length }];
+    for (const span of spans) {
+      const problems = showPromoSpanProblems(showPromoRules, categoryInput, span.seconds, span.chars);
+      if (problems.length) return problems;
+    }
+    return [];
+  }, [showPromoCreate, showPromoRules, categoryInput, isMultiSpan, orderedRuns,
+    adStart, adEnd, textTemplateInput]);
+  // The template's character floor: the show floor for a show read, else the sponsor one.
+  const minTemplateChars = showFloor?.chars ?? 50;
+
   // One `create` correction per run, in time order. Stops on the first
   // failure; already-saved runs are not re-submitted, and the modal stays
   // open with each run's outcome visible.
   const submitRuns = async () => {
     if (!onCreate) return;
     setMultiSubmitting(true);
+    setRunsError(null);
     const statuses: RunStatus[] = orderedRuns.map((run) => (
       runStatusByKey.get(runStatusKey(run)) === 'saved' ? 'saved' : 'pending'
     ));
+    const shared = {
+      sponsor: sponsorInput.trim(),
+      scope: effectiveScope,
+      reason: reasonInput,
+      category: categoryInput === '' ? null : categoryInput,
+    };
+    // The server checks every span first, so a refusal creates none of them.
+    try {
+      await checkCreateRuns(item.podcastSlug, item.episodeId, shared, orderedRuns
+        .filter((_, i) => statuses[i] !== 'saved')
+        .map((run) => ({ start: run.start, end: run.end, text_template: run.text.trim() })));
+    } catch (error) {
+      setRunsError(getErrorMessage(error, 'Could not check the spans.'));
+      setMultiSubmitting(false);
+      return;
+    }
     setRunStatusByKey((previous) => {
       const next = new Map(previous);
       orderedRuns.forEach((run, i) => {
@@ -360,11 +403,8 @@ function AdReviewModal({
           kind: 'create',
           start: run.start,
           end: run.end,
-          sponsor: sponsorInput.trim(),
           textTemplate: run.text.trim(),
-          scope: scopeInput,
-          reason: reasonInput,
-          category: categoryInput === '' ? null : categoryInput,
+          ...shared,
         }, { silent: true });
         statuses[i] = 'saved';
         setRunStatusByKey((previous) => new Map(previous).set(key, 'saved'));
@@ -1505,8 +1545,8 @@ function AdReviewModal({
                   disabled={lockMultiFields}
                   className={`mt-1 w-full ${textareaBase} text-xs font-mono`}
                 />
-                <div className={`text-xs mt-1 ${textTemplateInput.trim().length < 50 ? 'text-destructive' : 'text-muted-foreground'}`}>
-                  {textTemplateInput.trim().length} / 50 chars min
+                <div className={`text-xs mt-1 ${textTemplateInput.trim().length < minTemplateChars ? 'text-destructive' : 'text-muted-foreground'}`}>
+                  {textTemplateInput.trim().length} / {minTemplateChars} chars min
                 </div>
               </label>
             )}
@@ -1521,12 +1561,21 @@ function AdReviewModal({
               />
             </label>
             <Checkbox
-              checked={scopeInput === 'global'}
+              checked={effectiveScope === 'global'}
               onChange={(v) => setScopeInput(v ? 'global' : 'podcast')}
-              disabled={lockMultiFields}
+              disabled={lockMultiFields || showPromoCreate}
               label="Apply across all podcasts (global pattern)"
               labelClassName="text-sm"
             />
+            {showPromoCreate && (
+              <p className="text-xs text-muted-foreground">
+                With no sponsor, this read is learned for this show only.
+              </p>
+            )}
+            {showPromoProblems.map((problem) => (
+              <p key={problem} className="text-xs text-destructive">{problem}</p>
+            ))}
+            {runsError && <p className="text-xs text-destructive">{runsError}</p>}
             {isMultiSpan && shortRun && (
               <p className="text-xs text-destructive">
                 The {formatTime(shortRun.start)} - {formatTime(shortRun.end)} span is only{' '}
@@ -1622,7 +1671,8 @@ function AdReviewModal({
                 <button
                   type="button"
                   disabled={
-                    !sponsorInput.trim() ||
+                    (!sponsorInput.trim() && !showPromoCreate) ||
+                    showPromoProblems.length > 0 ||
                     multiSubmitting ||
                     (isMultiSpan
                       ? shortRun !== undefined
@@ -1642,7 +1692,7 @@ function AdReviewModal({
                         end: adEnd,
                         sponsor: sponsorInput.trim(),
                         textTemplate: textTemplateInput.trim(),
-                        scope: scopeInput,
+                        scope: effectiveScope,
                         reason: reasonInput,
                         category: categoryInput === '' ? null : categoryInput,
                       });
