@@ -269,12 +269,17 @@ def stats_suggestions(db, pattern: dict, unused_days: int, now=None) -> list[dic
         }))
     fp = pattern.get('false_positive_count') or 0
     conf = pattern.get('confirmation_count') or 0
-    if fp >= HIGH_FP_MIN and fp >= conf:
+    if is_high_false_positive(fp, conf):
         out.append(_suggestion('flag', 1.0, [f"{fp} false positives against {conf} confirmations"], {
             'false_positive_count': fp, 'confirmation_count': conf, 'contaminated': False,
             'contamination_reason': None, 'recommended': 'disable',
         }))
     return out
+
+
+def is_high_false_positive(false_positives: int, confirmations: int) -> bool:
+    """At least HIGH_FP_MIN false positives and no more confirmations than false positives."""
+    return false_positives >= HIGH_FP_MIN and false_positives >= confirmations
 
 
 # Transcript context

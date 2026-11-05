@@ -5,7 +5,7 @@ import logging
 from flask import redirect, request, send_file, url_for
 from api import (
     api, log_request, json_response, error_response, image_response,
-    get_database, get_storage, get_feed_auth_key,
+    get_database, get_storage, get_feed_auth_key, extract_transcript_segment,
 )
 from config import (
     is_keep_like, is_pending_review, resolve_chapters_in_notes,
@@ -18,10 +18,12 @@ from database.podcasts import is_local_feed, is_recents_feed, is_youtube_feed, r
 from utils.json_fields import load_json_list
 from utils.markers import parse_ad_markers
 from chapter_notes import format_chapter_block
-from utils.constants import EpisodeStatus
+from text_pattern_matcher import get_pattern_duration_bounds, podcast_show_rows
+from utils.constants import EpisodeStatus, is_show_promo_category
 from utils.episode_paths import episode_public_url
 import episode_runs
 from api.episodes import common
+from api.patterns import confirm_teaches_show
 
 logger = logging.getLogger('podcast.api')
 
@@ -294,6 +296,40 @@ def _episode_base_json(ep, *, slug=None, is_local=False, is_youtube=False, stora
     }
 
 
+# teachesShow answers per process, keyed by everything they read (see _mark_show_teaching).
+_TEACHES_SHOW_CACHE: dict = {}
+
+
+def _mark_show_teaching(db, slug, episode_id, markers):
+    """Set teachesShow on each marker: whether confirming it as is learns a new show read."""
+    candidates = []
+    for marker in markers:
+        marker['teachesShow'] = False
+        if is_show_promo_category(marker.get('category')) and marker.get('pattern_id') is None:
+            candidates.append(marker)
+    if not candidates:
+        return
+    transcript = db.get_transcript_for_timestamps(slug, episode_id) or ''
+    rows = podcast_show_rows(db, slug)
+    bounds = get_pattern_duration_bounds(db)
+    # The fuzzy checks cost ~90 ms a marker against 50 reads, so a GET reuses the answer
+    # until the transcript, the show's reads, the settings or the held markers change.
+    key = (slug, episode_id, hash(transcript), bounds,
+           tuple((r['id'], r['canon'], r.get('category')) for r in rows),
+           tuple((m['start'], m['end'], m['category'], m.get('sponsor')) for m in candidates))
+    flags = _TEACHES_SHOW_CACHE.get(key)
+    if flags is None:
+        flags = [confirm_teaches_show(
+            db, slug, marker,
+            extract_transcript_segment(transcript, marker['start'], marker['end']) or '',
+            rows=rows, bounds=bounds) for marker in candidates]
+        if len(_TEACHES_SHOW_CACHE) >= 128:
+            _TEACHES_SHOW_CACHE.clear()
+        _TEACHES_SHOW_CACHE[key] = flags
+    for marker, teaches in zip(candidates, flags, strict=True):
+        marker['teachesShow'] = teaches
+
+
 @api.route('/feeds/<slug>/episodes/<episode_id>', methods=['GET'])
 @log_request
 def get_episode(slug, episode_id):
@@ -348,6 +384,8 @@ def get_episode(slug, episode_id):
                     ad_markers.append(marker)
         except (json.JSONDecodeError, TypeError, KeyError):
             pass
+
+    _mark_show_teaching(db, slug, episode_id, pending_review_markers + rejected_ad_markers)
 
     # Cross-fetch differential result (Layer 3); null until a differential
     # run has stored one.

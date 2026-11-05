@@ -36,6 +36,11 @@ from utils.constants import (
     LEARNING_MAX_PATTERN_DURATION,
     LEARNING_MIN_PATTERN_DURATION,
     LEARNING_SPLIT_DURATION_FACTOR,
+    LEARNING_SHOW_PROMO_FLOORS,
+    SHOW_PROMO_CREATED_BY,
+    is_show_promo_candidate,
+    is_show_promo_pattern,
+    show_promo_floor_problem,
     is_non_brand_name,
     sanitize_sponsor_label,
 )
@@ -306,6 +311,25 @@ def required_fuzzy_score(phrase_len: int) -> float:
 # single read); spans at or under it keep the matcher's existing behavior.
 MAX_MATCH_DURATION = LONG_AD_WARN
 
+# Word cap on the template's first and last sentences used as a show match's edge phrases.
+SHOW_PROMO_EDGE_PHRASE_WORDS = 30
+# Show match cap: stored duration x (1 + fraction) + seconds, speech-rate slack only.
+SHOW_PROMO_DURATION_SLACK = (0.1, 2.0)
+# Share of a confirmed span's text a learned read must fill to be credited instead of
+# learning a longer sibling (an over-long match confirmed whole is the read plus talk).
+SHOW_PROMO_CONTAINED_MIN_SHARE = 0.6
+# Alignment score (0-100) at which most of a learned read counts as inside a span.
+SHOW_PROMO_COVERED_MIN_SCORE = 75
+
+
+def show_read_cap(pattern) -> float | None:
+    """Longest a show match may run: the stored duration plus SHOW_PROMO_DURATION_SLACK."""
+    if not pattern.avg_duration:
+        return None
+    fraction, seconds = SHOW_PROMO_DURATION_SLACK
+    return pattern.avg_duration * (1 + fraction) + seconds
+
+
 # Proportional TF-IDF window sizing
 WINDOW_SIZES = [500, 1000, 1500, 2500]
 WINDOW_SIZE_TOLERANCE = 0.6
@@ -472,6 +496,8 @@ class TextMatch:
     category: str | None = None
     # Tier-1 trust (user-created or community pattern); see is_defined_pattern.
     defined: bool = False
+    # Learned through the show path; carried so the reviewer needs no database lookup.
+    show_promo: bool = False
     # pattern_ids of matches merged into this one, for match-credit recording.
     absorbed_ids: list = field(default_factory=list)
     # True when an edge came from duration estimation, not matched text
@@ -503,10 +529,133 @@ class AdPattern:
     source_language: str | None = None  # ISO 639-1 code of the transcript the pattern was learned from (#252)
     category: str | None = None  # Segment category (#565); None on a legacy/unmigrated row
     created_by: str | None = None  # 'user', 'auto', 'community'; feeds is_defined_pattern
+    is_show_promo: bool = field(init=False, repr=False)
+
+    def __post_init__(self):
+        self.is_show_promo = is_show_promo_pattern(self)
 
     @property
     def is_defined(self) -> bool:
         return is_defined_pattern({'created_by': self.created_by, 'source': self.source})
+
+
+def get_pattern_duration_bounds(db) -> tuple[int, int]:
+    """Configured [min, max] source-span duration for a learned pattern.
+
+    isinstance rather than int(): a MagicMock db converts to 1 and would
+    cap every span at one second, which several fixtures would hit.
+    """
+    def read(key: str, fallback: int) -> int:
+        value = db.get_setting_int(key, fallback) if db else None
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else fallback
+
+    return (read('learning_min_pattern_duration', LEARNING_MIN_PATTERN_DURATION),
+            read('learning_max_pattern_duration', LEARNING_MAX_PATTERN_DURATION))
+
+
+def podcast_show_rows(db, podcast_id) -> list[dict]:
+    """The podcast's active show patterns, each with its canonical template under 'canon';
+    empty (logged) when they cannot be read."""
+    try:
+        rows = db.get_ad_patterns(podcast_id=podcast_id) if podcast_id else []
+    except Exception as e:
+        logger.warning(f"Could not read {podcast_id} patterns for show-read reuse: {e}")
+        return []
+    return [{**row, 'canon': canonicalize_for_dedupe(row.get('text_template') or '')}
+            for row in rows if is_show_promo_pattern(row)]
+
+
+def covered_show_reads(text: str, rows: list[dict]) -> list[tuple[float, dict, int, int]]:
+    """(score, row, start, end) of each shorter show read most of which aligns inside
+    canonical text."""
+    covered = []
+    for row in rows:
+        template = row['canon']
+        if not template or len(template) >= len(text):
+            continue
+        hit = fuzz.partial_ratio_alignment(template, text)
+        if hit is not None and hit.score >= SHOW_PROMO_COVERED_MIN_SCORE:
+            covered.append((hit.score, row, hit.dest_start, hit.dest_end))
+    return covered
+
+
+def show_promo_learn_problem(db, category, duration, text, rows=(), *, bounds=None,
+                             covered=None) -> str | None:
+    """Why a span cannot be learned as a show read, or None; every show path applies it.
+    rows: the podcast's show patterns (podcast_show_rows), for the two-reads check.
+    bounds and covered (covered_show_reads of the canonical text) save recomputing them."""
+    min_s, max_s = bounds or get_pattern_duration_bounds(db)
+    problem = show_promo_floor_problem(category, duration, len(text), min_s, max_s)
+    if problem:
+        return problem
+    if len(text) > MAX_PATTERN_CHARS:
+        return f"text length {len(text)} exceeds the {MAX_PATTERN_CHARS} character maximum"
+    transitions = len(find_transition_offsets(text))
+    if transitions > 1:
+        return f"found {transitions} ad transitions, likely more than one read"
+    # Distinct places in the span where a learned read sits; one read learned twice is one place.
+    places = []
+    if covered is None:
+        covered = covered_show_reads(canonicalize_for_dedupe(text), rows)
+    for _, row, start, end in sorted(covered, key=lambda c: c[2]):
+        if places and start < places[-1][1] - (end - start) / 2:
+            continue
+        places.append((row['id'], end))
+    if len(places) > 1:
+        ids = ', '.join(f'#{pid}' for pid, _ in places)
+        return (f"the span covers {len(places)} reads this show already learned (patterns {ids}); "
+                f"confirm each read on its own")
+    return None
+
+
+def find_reusable_show_read(text: str, category: str, rows: list[dict], *,
+                            covered=None) -> tuple[int, str] | None:
+    """(id, why) of the show pattern a confirmed span would credit instead of being learned:
+    a near-duplicate, else the best read of `category` that fills most of the span or holds it.
+    rows and covered as for show_promo_learn_problem."""
+    canonical = canonicalize_for_dedupe(text)
+    threshold = LEARNING_DEDUPE_SIMILARITY_THRESHOLD * 100
+    candidates = []
+    for row in rows:
+        sim = similarity(canonical, row['canon'])
+        if sim >= LEARNING_DEDUPE_SIMILARITY_THRESHOLD:
+            return row['id'], f"near-duplicate (sim {sim:.2f})"
+        if row.get('category') == category and len(row['canon']) > len(canonical):
+            score = fuzz.partial_ratio(canonical, row['canon'])
+            if score >= threshold:
+                candidates.append((score, row['id'], 'part of a learned read'))
+    if covered is None:
+        covered = covered_show_reads(canonical, rows)
+    candidates += [(score, row['id'], 'contained read') for score, row, start, end in covered
+                   if score >= threshold and row.get('category') == category
+                   and end - start >= SHOW_PROMO_CONTAINED_MIN_SHARE * len(canonical)]
+    if not candidates:
+        return None
+    score, pid, kind = max(candidates)
+    return pid, f"{kind} ({score:.0f}%)"
+
+
+def show_read_verdict(db, category, duration, text, rows, *, bounds=None,
+                      covered=None) -> tuple[str | None, tuple[int, str] | None]:
+    """(refusal, reused) for a span a confirm would learn as a show read: why it is not
+    learned, else the learned read it credits instead; (None, None) learns a new read."""
+    if covered is None:
+        covered = covered_show_reads(canonicalize_for_dedupe(text), rows) if rows else []
+    problem = show_promo_learn_problem(db, category, duration, text, rows,
+                                       bounds=bounds, covered=covered)
+    if problem:
+        return problem, None
+    return None, find_reusable_show_read(text, category, rows, covered=covered)
+
+
+def show_promo_rules(db) -> dict:
+    """The show-pattern floors and maximum as the server applies them, for the UI."""
+    min_s, max_s = get_pattern_duration_bounds(db)
+    return {
+        'floors': {category: {'seconds': max(min_s, seconds), 'chars': chars}
+                   for category, (seconds, chars) in LEARNING_SHOW_PROMO_FLOORS.items()},
+        'maxSeconds': max_s,
+    }
 
 
 class TextPatternMatcher:
@@ -789,6 +938,7 @@ class TextPatternMatcher:
         content_matches = self._find_content_matches(
             full_text, segments, segment_map, content_patterns
         )
+        content_matches = self._show_promo_runs(content_matches, content_patterns)
         matches.extend(content_matches)
 
         # Strategy 2: Fuzzy intro/outro phrase matching
@@ -804,6 +954,8 @@ class TextPatternMatcher:
         matches = self._refine_boundaries(
             matches, segments, phrase_patterns, full_text, segment_map
         )
+        matches = self._merge_overlapping_show_reads(
+            matches, {p.id: show_read_cap(p) for p in applicable_patterns if p.is_show_promo})
 
         # Trim/reject spans that ran past the real ad into show content
         matches = self._constrain_overlong_spans(matches, segments)
@@ -893,6 +1045,27 @@ class TextPatternMatcher:
             applicable.append(pattern)
 
         return applicable
+
+    @staticmethod
+    def _show_promo_runs(matches, patterns):
+        """One match per run of overlapping content windows of each show pattern; built
+        here because _merge_matches never merges show matches (bounded in _refine_boundaries)."""
+        show = {p.id for p in patterns if p.is_show_promo}
+        if not show:
+            return matches
+        kept, runs = [], {}
+        for hit in sorted(matches, key=lambda m: m.start):
+            if hit.pattern_id not in show:
+                kept.append(hit)
+                continue
+            group = runs.setdefault(hit.pattern_id, [])
+            if group and hit.start <= group[-1].end:
+                run = group[-1]
+                best = run if run.confidence >= hit.confidence else hit
+                group[-1] = replace(best, start=run.start, end=max(run.end, hit.end))
+            else:
+                group.append(hit)
+        return kept + [run for group in runs.values() for run in group]
 
     def _find_content_matches(
         self,
@@ -1021,6 +1194,7 @@ class TextPatternMatcher:
                         match_type="content",
                         category=pattern.category,
                         defined=pattern.is_defined,
+                        show_promo=pattern.is_show_promo,
                     ))
 
         window_bounds = []
@@ -1100,6 +1274,7 @@ class TextPatternMatcher:
                             category=pattern.category,
                             matched_text=matched,
                             defined=pattern.is_defined,
+                            show_promo=pattern.is_show_promo,
                             span_estimated=span_estimated,
                             text_start=start_time,
                             text_end=intro_text_end if span_estimated else end_time,
@@ -1139,6 +1314,7 @@ class TextPatternMatcher:
                             category=pattern.category,
                             matched_text=matched,
                             defined=pattern.is_defined,
+                            show_promo=pattern.is_show_promo,
                             span_estimated=span_estimated,
                             text_start=outro_text_start if span_estimated else start_time,
                             text_end=end_time,
@@ -1320,6 +1496,47 @@ class TextPatternMatcher:
 
         return start_time, end_time
 
+    @staticmethod
+    def _merge_overlapping_show_reads(matches: list[TextMatch],
+                                      caps: dict | None = None) -> list[TextMatch]:
+        """Union show matches whose bounded spans overlap, so they never become overlapping markers.
+
+        The union is attributed to a member whose cap (see show_read_cap) holds it, the more
+        confident first; when no cap holds it the reads stay two cuts, the later one starting
+        where the earlier ends.
+        """
+        caps = caps or {}
+
+        def fits(match, start, end):
+            cap = caps.get(match.pattern_id)
+            return cap is None or end - start <= cap + 1e-6
+
+        shows = sorted((m for m in matches if m.show_promo), key=lambda m: m.start)
+        merged = []
+        for match in shows:
+            prev = merged[-1] if merged else None
+            if prev is None or match.start >= prev.end:
+                merged.append(match)
+                continue
+            start, end = prev.start, max(prev.end, match.end)
+            by_confidence = sorted((prev, match), key=lambda m: m.confidence, reverse=True)
+            holders = [m for m in by_confidence if fits(m, start, end)]
+            if not holders:
+                text_start = None if match.text_start is None else max(match.text_start, prev.end)
+                merged.append(replace(match, start=prev.end, text_start=text_start))
+                continue
+            best = holders[0]
+            loser = match if best is prev else prev
+            text_starts = [t for t in (prev.text_start, match.text_start) if t is not None]
+            text_ends = [t for t in (prev.text_end, match.text_end) if t is not None]
+            merged[-1] = replace(
+                best, start=start, end=end,
+                absorbed_ids=prev.absorbed_ids + match.absorbed_ids + [loser.pattern_id],
+                span_estimated=prev.span_estimated or match.span_estimated,
+                text_start=min(text_starts) if text_starts else None,
+                text_end=max(text_ends) if text_ends else None)
+        return [m for m in matches if not m.show_promo] + merged
+
     def _merge_matches(self, matches: list[TextMatch]) -> list[TextMatch]:
         """Merge overlapping matches."""
         if not matches:
@@ -1341,7 +1558,9 @@ class TextPatternMatcher:
             same_sponsor = (
                 (current.sponsor or '').lower() == (match.sponsor or '').lower()
             )
-            if same_sponsor and match.start <= current.end + 5.0:
+            # A show match is already one run per read; merging would cut the talk between reads.
+            if (same_sponsor and not current.show_promo and not match.show_promo
+                    and match.start <= current.end + 5.0):
                 # Merge - a defined (tier-1) match wins ownership regardless
                 # of confidence; otherwise keep higher confidence.
                 if current.defined != match.defined:
@@ -1480,27 +1699,36 @@ class TextPatternMatcher:
                  if segments[i]['end'] > start and segments[i]['start'] < end]
         return (spans[0][0], spans[-1][1]) if spans else None
 
-    def _refine_edge(self, text_lower, segment_map, segments, variants,
-                     lo_t, hi_t, extract_time, pattern, match, outro):
-        """Phrase-hit time for one edge in [lo_t, hi_t], preferring the largest trim that leaves no pattern match."""
+    def _phrase_hit_times(self, text_lower, segment_map, segments, variants,
+                          lo_t, hi_t, extract_time) -> dict:
+        """{time: (start_char, end_char)} of every fuzzy hit of variants in [lo_t, hi_t]."""
         bounds = self._char_range(segment_map, segments, lo_t, hi_t)
         if bounds is None:
-            return None
+            return {}
         lo, hi = bounds
         region = text_lower[lo:hi]
-        times = set()
+        times = {}
         for phrase, cutoff in self._eligible_phrases(variants):
             for start, end, _ in self._fuzzy_find_all(region, phrase, cutoff):
                 t = extract_time(lo, start, region[start:end], segment_map, segments)
                 # Hits snap to 20-30s segment edges and _char_pos_to_time falls back
                 # to 0.0, so only a time inside the requested window counts.
                 if lo_t <= t <= hi_t:
-                    times.add(t)
+                    times.setdefault(t, (lo + start, lo + end))
+        return times
+
+    def _refine_edge(self, hits, segments, pattern, match, outro):
+        """Phrase-hit time for one edge among hits (_phrase_hit_times), preferring the largest
+        trim that leaves no pattern match."""
+        times = set(hits)
         if not times:
             return None
         pick = max if outro else min
+        # A show pattern's phrases are its own first and last sentences, so the outermost hit
+        # is the edge; the segment-granular residual check would reject the true edge.
         if (self._vectorizer is None or self._pattern_vectors is None
-                or pattern.id not in self._pattern_row_index):
+                or pattern.id not in self._pattern_row_index
+                or pattern.is_show_promo):
             return pick(times)
         inner = sorted((t for t in times if (t <= match.end if outro else t >= match.start)),
                        reverse=not outro)
@@ -1531,6 +1759,60 @@ class TextPatternMatcher:
                 result[i] = True
         return result
 
+    @staticmethod
+    def _boundary_variants(pattern: AdPattern) -> tuple[list, list]:
+        """(intro, outro) phrases that may set a match's edges; a show pattern stores none,
+        so its template's first and last sentences bound it (never used to find a match)."""
+        if not pattern.is_show_promo:
+            return pattern.intro_variants, pattern.outro_variants
+        template = pattern.text_template or ''
+        intro = _extract_intro_phrase(template).split()[:SHOW_PROMO_EDGE_PHRASE_WORDS]
+        outro = _extract_outro_phrase(template).split()[-SHOW_PROMO_EDGE_PHRASE_WORDS:]
+        return [' '.join(intro)], [' '.join(outro)]
+
+    def _bound_show_read(self, match, pattern, start, end, start_aligned, end_aligned,
+                         intro_hits, outro_hits, segment_map, segments):
+        """The refined show match capped at its stored duration, or None when neither edge
+        aligns: a missed read is safer than a cut into the show without the reviewer.
+        intro_hits and outro_hits are the edges' _phrase_hit_times."""
+        if not start_aligned and not end_aligned:
+            logger.info(
+                f"Dropping show pattern {pattern.id} match "
+                f"{match.start:.1f}-{match.end:.1f}s: neither end of the read aligns")
+            return None
+        text_start = text_end = None
+        estimated = False
+        # Over the cap, or one edge unaligned and past the stored duration: the aligned
+        # edge stays and the other is the stored duration away from it.
+        cap = show_read_cap(pattern)
+        one_edge = start_aligned != end_aligned
+        if pattern.avg_duration and (end - start > cap
+                                     or (one_edge and end - start > pattern.avg_duration)):
+            if start_aligned:
+                end = self._estimate_end_from_duration(pattern, start)
+                near, hits = start, intro_hits
+            else:
+                start = self._estimate_start_from_duration(pattern, end)
+                near, hits = end, outro_hits
+            # The aligned phrase's far edge bounds the text actually matched.
+            chars = hits.get(near)
+            far = near
+            if chars is not None:
+                hit_start, hit_end = self._char_pos_to_time(chars[0], chars[1], segment_map, segments)
+                far = hit_end if start_aligned else hit_start
+            text_start, text_end = (near, far) if start_aligned else (far, near)
+            estimated = True
+            text_start = max(start, text_start)
+            text_end = min(end, text_end)
+        if (start, end) != (match.start, match.end):
+            logger.info(
+                f"Show pattern {pattern.id} match {match.start:.1f}-{match.end:.1f}s cut to "
+                f"{start:.1f}-{end:.1f}s (aligned to the learned read"
+                f"{', one edge from its stored duration' if estimated else ''})")
+        # No content_end: an end cue in the windows' reach must not stretch the read over talk.
+        return replace(match, start=start, end=end, span_estimated=estimated,
+                       text_start=text_start, text_end=text_end)
+
     def _refine_boundaries(
         self,
         matches: list[TextMatch],
@@ -1556,22 +1838,30 @@ class TextPatternMatcher:
 
                 new_start = match.start
                 new_end = match.end
+                intro_variants, outro_variants = self._boundary_variants(pattern)
 
                 # Content spans are window-granular, so the phrase may sit well inside the span.
-                intro = self._refine_edge(
-                    text_lower, segment_map, segments, pattern.intro_variants,
-                    match.start - 10.0, match.end, self._phrase_start_time,
-                    pattern, match, outro=False
-                )
+                intro_hits = self._phrase_hit_times(
+                    text_lower, segment_map, segments, intro_variants,
+                    match.start - 10.0, match.end, self._phrase_start_time)
+                intro = self._refine_edge(intro_hits, segments, pattern, match, outro=False)
                 if intro is not None and match.end - intro >= MIN_AD_DURATION:
                     new_start = intro
-                outro = self._refine_edge(
-                    text_lower, segment_map, segments, pattern.outro_variants,
-                    match.start, match.end + 10.0, self._phrase_end_time,
-                    pattern, match, outro=True
-                )
+                outro_hits = self._phrase_hit_times(
+                    text_lower, segment_map, segments, outro_variants,
+                    match.start, match.end + 10.0, self._phrase_end_time)
+                outro = self._refine_edge(outro_hits, segments, pattern, match, outro=True)
                 if outro is not None and outro - new_start >= MIN_AD_DURATION:
                     new_end = outro
+
+                if pattern.is_show_promo:
+                    bounded = self._bound_show_read(
+                        match, pattern, new_start, new_end,
+                        new_start == intro, new_end == outro,
+                        intro_hits, outro_hits, segment_map, segments)
+                    if bounded is not None:
+                        refined.append(bounded)
+                    continue
 
                 changed = new_start != match.start or new_end != match.end
                 if changed:
@@ -1605,17 +1895,7 @@ class TextPatternMatcher:
     INVALID_SPONSORS = INVALID_SPONSOR_VALUES
 
     def _pattern_duration_bounds(self) -> tuple[int, int]:
-        """Configured [min, max] source-span duration for a learned pattern.
-
-        isinstance rather than int(): a MagicMock db converts to 1 and would
-        cap every span at one second, which several fixtures would hit.
-        """
-        def read(key: str, fallback: int) -> int:
-            value = self.db.get_setting_int(key, fallback) if self.db else None
-            return int(value) if isinstance(value, int) and not isinstance(value, bool) else fallback
-
-        return (read('learning_min_pattern_duration', LEARNING_MIN_PATTERN_DURATION),
-                read('learning_max_pattern_duration', LEARNING_MAX_PATTERN_DURATION))
+        return get_pattern_duration_bounds(self.db)
 
     def _registry(self):
         """The SponsorService backing brand lookups, built from db on first use."""
@@ -1890,6 +2170,11 @@ class TextPatternMatcher:
         if not self.db:
             return None
 
+        if is_show_promo_candidate(sponsor, category):
+            return self.create_show_promo_pattern_from_ad(
+                segments, start, end, category, scope=scope, podcast_id=podcast_id,
+                network_id=network_id, episode_id=episode_id, ad_text=ad_text)
+
         # Validate sponsor name before creating pattern
         if not sponsor or len(sponsor.strip()) < 2:
             logger.warning(f"Rejecting pattern: invalid sponsor name '{sponsor}'")
@@ -2078,6 +2363,74 @@ class TextPatternMatcher:
         except Exception as e:
             logger.error(f"Failed to create pattern: {e}")
             return None
+
+    def create_show_promo_pattern_from_ad(
+        self,
+        segments: list[dict],
+        start: float,
+        end: float,
+        category: str,
+        scope: str = "podcast",
+        podcast_id: str = None,
+        network_id: str = None,
+        episode_id: str = None,
+        ad_text: str = None,
+        on_created=None,
+        rows: list[dict] | None = None,
+        covered=None,
+    ) -> int | None:
+        """Learn a sponsorless read for one show: podcast scope and the category floors
+        instead of sponsor gates; no intro/outro phrases, since its last line may be dialogue.
+        on_created(pattern_id) runs for a new pattern only, not a credited one. rows and
+        covered: the caller's podcast_show_rows and covered_show_reads, when it has them."""
+        if not self.db:
+            return None
+        if scope != 'podcast' or not podcast_id:
+            logger.warning(f"Rejecting {category} pattern: a sponsorless pattern is podcast-scoped only")
+            return None
+        duration = end - start
+        if ad_text is None:
+            learning_segments = _segments_for_pattern_learning(segments, start, end)
+            if learning_segments is None:
+                return None
+            ad_text = self._get_text_around_time(learning_segments, start, end)
+        if rows is None:
+            rows = podcast_show_rows(self.db, podcast_id)
+        problem, reused = show_read_verdict(self.db, category, duration, ad_text, rows,
+                                            covered=covered)
+        if problem:
+            logger.warning(f"Skipping {category} pattern creation: {problem}")
+            return None
+        if reused is not None:
+            pid, why = reused
+            logger.info(f"Show read is pattern #{pid} again ({why}); crediting it instead of learning")
+            try:
+                self.db.increment_pattern_match(pid)
+            except Exception as e:
+                logger.warning(f"Failed to record show-read match: {e}")
+            return pid
+        try:
+            pattern_id = self.db.create_ad_pattern(
+                scope=scope,
+                text_template=ad_text,
+                intro_variants=[],
+                outro_variants=[],
+                podcast_id=podcast_id,
+                network_id=network_id,
+                created_from_episode_id=episode_id,
+                duration=duration,
+                created_by=SHOW_PROMO_CREATED_BY,
+                source_language=get_pattern_language(self.db, slug=podcast_id),
+                category=category,
+            )
+            logger.info(f"Created {category} show pattern {pattern_id} for {podcast_id}")
+            self._load_patterns()
+        except Exception as e:
+            logger.error(f"Failed to create show pattern: {e}")
+            return None
+        if on_created:
+            on_created(pattern_id)
+        return pattern_id
 
     def split_pattern(self, pattern_id: int) -> list[int]:
         """Split a multi-sponsor pattern into separate patterns.

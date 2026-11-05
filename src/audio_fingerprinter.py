@@ -411,6 +411,8 @@ class FingerprintMatch:
     # Segment category (#565) inherited from the matched pattern; see
     # TextMatch.category in text_pattern_matcher.py for the same rationale.
     category: str | None = None
+    # A learned show read matched in its own podcast; set by the detector.
+    show_promo: bool = False
 
 
 @dataclass

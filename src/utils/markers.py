@@ -430,7 +430,7 @@ MERGED_MEMBER_SPANS = 'merged_member_spans'
 # Per-member evidence recorded at merge time, before merges move the edges.
 _MEMBER_FIELDS = ('confidence', 'precise_start', 'precise_end',
                   'fingerprint_match_start', 'fingerprint_match_end',
-                  'span_estimated', 'pattern_id', 'sponsor', 'category')
+                  'span_estimated', 'pattern_id', 'sponsor', 'category', 'show_promo')
 
 # Stages measured from audio or matched transcript text, not proposed by a model.
 # dai_differential is not one: a cross-fetch diff earns KeepDifferentialOverride
@@ -572,6 +572,9 @@ def member_spans(marker: dict) -> list[dict]:
     category = repair_segment_category(marker.get('category'))
     if category:
         member['category'] = category
+    # The reviewer skips a merged marker only when every member is a learned show read.
+    if marker.get('show_promo'):
+        member['show_promo'] = True
     if stage in COARSE_MEMBER_STAGES:
         confidence = finite_number(marker.get('confidence'))
         if confidence is not None:
@@ -585,8 +588,9 @@ def member_spans(marker: dict) -> list[dict]:
         if match_lo is not None and match_hi is not None:
             member['fingerprint_match_start'] = match_lo
             member['fingerprint_match_end'] = match_hi
-        if marker.get('pattern_id') is not None:
-            member['pattern_id'] = marker['pattern_id']
+    # Which pattern matched, so a trim can tell one read from several.
+    if stage in ('fingerprint', 'text_pattern') and marker.get('pattern_id') is not None:
+        member['pattern_id'] = marker['pattern_id']
     return [member]
 
 
@@ -602,6 +606,18 @@ def _take_coarse_edge(prior: dict, span: dict, edge: str, pick) -> None:
         return
     if key in prior or key in span:
         prior[key] = flag
+
+
+# Stages whose match of a learned show read carries the show provenance.
+_SHOW_READ_STAGES = ('text_pattern', 'fingerprint')
+
+
+def is_lone_show_read(ad: dict) -> bool:
+    """A text or fingerprint marker of one learned show read, nothing folded into it. Two of
+    these that do not overlap stay two markers: each is bounded to its own read, and a
+    fold could outgrow both reads' caps."""
+    return (ad.get('detection_stage') in _SHOW_READ_STAGES and ad.get('show_promo') is True
+            and not ad.get('merged_distinct_ads'))
 
 
 def member_label(member: dict) -> tuple[str | None, str | None]:
@@ -624,6 +640,7 @@ def _coalesce_coarse_members(spans: list[dict]) -> list[dict]:
             (m for m in merged if m.get('stage') == stage
              and stage in COARSE_MEMBER_STAGES
              and labels_compatible(member_label(m), member_label(span))
+             and bool(m.get('show_promo')) == bool(span.get('show_promo'))
              and span['start'] <= m['end'] and span['end'] >= m['start']),
             None) if stage in COARSE_MEMBER_STAGES else None
         if prior is None:

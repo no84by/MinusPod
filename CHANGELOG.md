@@ -8,6 +8,24 @@ Alongside the standard sections, a "Breaking" section marks changes
 that require operator action; these are surfaced at the top of stable
 release notes.
 
+## [Unreleased]
+
+### Added
+
+- Confirming, adjusting or adding an interaction, self-promo or cross-promo
+  marker with no sponsor teaches the show. Later episodes cut the read by
+  pattern match, without an LLM call or the ad reviewer. A read needs at
+  least 20 s and 150 characters (30 s and 225 for cross-promo). A show
+  pattern rejected at least twice and at least as often as a user confirmed
+  it is disabled. These patterns stay on their podcast, list under a Show
+  origin on the Patterns page and are not exported to the community. Show
+  patterns are fingerprinted from the original audio when it is retained.
+
+### Fixed
+
+- A trimmed confirm or adjust with no pattern id now judges and stores the
+  trimmed span, not the detected one, for sponsor patterns too.
+
 ## [2.101.19] - 2026-11-04
 
 ### Changed

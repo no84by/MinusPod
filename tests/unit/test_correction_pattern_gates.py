@@ -91,3 +91,32 @@ def test_the_correction_is_still_recorded_when_the_pattern_is_refused(client):
     resp = _confirm(client, db, 1191.5, 1367.9)
     assert resp.status_code == 200
     db.create_pattern_correction.assert_called()
+
+
+def _post(client, db, payload):
+    with patch('api.patterns.get_database', return_value=db):
+        return client.post(
+            f'/api/v1/episodes/{SLUG}/{EPISODE_ID}/corrections',
+            data=json.dumps(payload), content_type='application/json',
+        )
+
+
+def _trimmed(kind, start, end, adj_start, adj_end):
+    original = {'start': start, 'end': end, 'sponsor': 'ExampleSponsor', 'reason': 'host-read sponsor'}
+    return {'type': kind, 'original_ad': original, 'sponsor': 'ExampleSponsor',
+            'adjusted_start': adj_start, 'adjusted_end': adj_end}
+
+
+@pytest.mark.parametrize('kind', ['adjust', 'confirm'])
+def test_a_trimmed_sponsor_span_stores_the_trimmed_duration(client, kind):
+    db = _mock_db(CLEAN_AD)
+    assert _post(client, db, _trimmed(kind, 0.0, 90.0, 0.0, 60.0)).status_code == 200
+    db.create_ad_pattern.assert_called_once()
+    assert db.create_ad_pattern.call_args.kwargs['duration'] == pytest.approx(60.0)
+
+
+@pytest.mark.parametrize('kind', ['adjust', 'confirm'])
+def test_a_trimmed_sponsor_span_under_the_duration_floor_learns_nothing(client, kind):
+    db = _mock_db(CLEAN_AD)
+    assert _post(client, db, _trimmed(kind, 0.0, 60.0, 0.0, 12.0)).status_code == 200
+    db.create_ad_pattern.assert_not_called()

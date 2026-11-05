@@ -1,19 +1,24 @@
 """Pattern routes: /patterns/* endpoints and corrections."""
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from itertools import combinations
 
 from config import (
-    MIN_AD_DURATION, SEGMENT_CATEGORIES,
+    MIN_AD_DURATION, SEGMENT_CATEGORIES, SEGMENT_CATEGORY_LABELS,
     count_pending_review, is_keep_like, is_pending_review, resolve_max_ad_duration_confirmed,
     resolve_max_boundary_shift,
     SNIPPET_EXCLUDED_HOLD_REASONS, SNIPPET_EXCLUDED_SQL, SNIPPET_EXCLUDED_SQL_PARAMS,
     SNIPPET_EXCLUDED_STAGE_REASONS,
 )
+from utils.constants import (is_show_promo_candidate, is_show_promo_category,
+                             is_show_promo_pattern, sanitize_sponsor_label)
 from utils.markers import clip_merge_spans, find_marker_in_list, parse_ad_markers
 from utils.time import utc_now_iso, utc_now, parse_iso_datetime
 from sponsor_normalize import get_or_create_known_sponsor
+from audio_fingerprinter import AudioFingerprinter
+from pattern_cleanup import is_high_false_positive
 from pattern_service import PatternService, compute_pattern_trust
 from pattern_variants import derive_intro_outro, merge_variants
 from pattern_clusters import merge_suggestions
@@ -25,13 +30,14 @@ from utils.text import (
 )
 from text_pattern_matcher import (
     split_template_text, can_split_pattern, MAX_PATTERN_CHARS, TextPatternMatcher,
+    covered_show_reads, podcast_show_rows, show_promo_learn_problem, show_read_verdict,
 )
 
 from flask import Response, request
 
 from api import (
     api, limiter, log_request, json_response, error_response,
-    get_database, extract_transcript_segment, extract_sponsor_from_text,
+    get_database, get_storage, extract_transcript_segment, extract_sponsor_from_text,
     _find_similar_pattern,
 )
 
@@ -77,6 +83,7 @@ def list_patterns():
         pattern['is_active'] = bool(pattern.get('is_active'))
         pattern['trust'] = compute_pattern_trust(pattern, now)
         pattern['can_split'] = can_split_pattern(pattern)
+        pattern['is_show_promo'] = is_show_promo_pattern(pattern)
 
     return json_response({'patterns': patterns})
 
@@ -95,6 +102,7 @@ def get_pattern_stats():
         'inactive': 0,
         'by_scope': {'global': 0, 'network': 0, 'podcast': 0},
         'no_sponsor': 0,
+        'show_promo': 0,
         'never_matched': 0,
         'stale_count': 0,
         'high_false_positive_count': 0,
@@ -117,8 +125,11 @@ def get_pattern_stats():
         if scope in stats['by_scope']:
             stats['by_scope'][scope] += 1
 
+        # A learned show read has no sponsor by design
+        if is_show_promo_pattern(p):
+            stats['show_promo'] += 1
         # No sponsor (Unknown)
-        if not p.get('sponsor'):
+        elif not p.get('sponsor'):
             stats['no_sponsor'] += 1
             stats['no_sponsor_patterns'].append({
                 'id': p['id'],
@@ -356,6 +367,7 @@ def get_pattern(pattern_id):
         return error_response('Pattern not found', 404)
 
     pattern['is_active'] = bool(pattern.get('is_active'))
+    pattern['is_show_promo'] = is_show_promo_pattern(pattern)
     return json_response(pattern)
 
 
@@ -605,7 +617,7 @@ def _validate_create_correction_input(data):
 
     Returns (parsed_dict, error_response). On success, error_response is
     None and parsed_dict has keys: start, end, sponsor_text, text_template,
-    reason, scope.
+    reason, scope, category, show_promo.
     """
     start = data.get('start')
     end = data.get('end')
@@ -626,7 +638,8 @@ def _validate_create_correction_input(data):
         return None, error_response('start and end must be numbers', 400)
     if not (start >= 0 and end > start):
         return None, error_response('require 0 <= start < end', 400)
-    if not sponsor_text:
+    show_promo = is_show_promo_candidate(sponsor_text, category)
+    if not sponsor_text and not show_promo:
         return None, error_response('Sponsor is required', 400)
     if len(text_template) < 50:
         return None, error_response('text_template must be at least 50 characters', 400)
@@ -634,6 +647,9 @@ def _validate_create_correction_input(data):
         return None, error_response("scope must be 'podcast' or 'global'", 400)
     if category is not None and category not in SEGMENT_CATEGORIES:
         return None, error_response('Invalid category', 400)
+    if show_promo and scope != 'podcast':
+        return None, error_response(
+            'A pattern without a sponsor is limited to this podcast', 400)
 
     return {
         'start': start,
@@ -643,6 +659,7 @@ def _validate_create_correction_input(data):
         'reason': reason,
         'scope': scope,
         'category': category,
+        'show_promo': show_promo,
     }, None
 
 
@@ -660,7 +677,7 @@ def _insert_manual_marker(episode, start, end, sponsor_name, reason,
     synthesized_reason = (
         reason.strip()
         if reason and reason.strip()
-        else f"{sponsor_name}: manually added ad"
+        else f"{sponsor_name or SEGMENT_CATEGORY_LABELS.get(category, 'Segment')}: manually added ad"
     )
     new_marker = {
         'start': start,
@@ -721,6 +738,13 @@ def _create_patterns_from_segments(
             if pattern_service:
                 pattern_service.record_pattern_match(pid, episode_id)
         else:
+            if not is_primary_segment and is_show_promo_candidate(seg['sponsor'], category):
+                # A piece has no span of its own to judge against the show floors.
+                logger.info(
+                    f"Skipping sponsorless {category} piece in auto-split "
+                    f"{log_context}: only a whole confirmed read can become a show pattern"
+                )
+                continue
             if is_primary_segment:
                 seg_sponsor = primary_sponsor
                 seg_sponsor_id = (
@@ -769,6 +793,43 @@ def _create_patterns_from_segments(
     return primary_id, all_ids
 
 
+def _create_refusal(db, episode, parsed, show_rows, covered):
+    """Why a validated `create` span cannot be created, or None. A sponsorless show read is
+    judged by the same rules as a confirm (show_rows and covered: its podcast_show_rows and
+    covered_show_reads)."""
+    start, end, category = parsed['start'], parsed['end'], parsed['category']
+    duration = episode.get('original_duration') or 0
+    if duration and end > duration + 1:
+        return f'end ({end}) exceeds episode duration ({duration})'
+    if parsed['show_promo']:
+        problem = show_promo_learn_problem(db, category, end - start, parsed['text_template'],
+                                           show_rows, covered=covered)
+        if problem:
+            return f'{SEGMENT_CATEGORY_LABELS[category]} read not learned for this show: {problem}'
+    return None
+
+
+def _check_create_runs(db, slug, episode_id, data):
+    """Check every span of a multi-span Mark ad before the client creates any of them; the
+    first refusal names its span and creates nothing."""
+    episode = db.get_episode(slug, episode_id)
+    if not episode:
+        return error_response('Episode not found', 404)
+    show_rows = None
+    for number, run in enumerate(data['check_runs'], 1):
+        parsed, err = _validate_create_correction_input({**data, **run})
+        if err is not None:
+            problem = err.get_json()['error']
+        else:
+            if show_rows is None:
+                show_rows = podcast_show_rows(db, slug) if parsed['show_promo'] else []
+            covered = covered_show_reads(canonicalize_for_dedupe(parsed['text_template']), show_rows)
+            problem = _create_refusal(db, episode, parsed, show_rows, covered)
+        if problem:
+            return error_response(f"Span {number} ({run.get('start')}-{run.get('end')}s): {problem}", 400)
+    return json_response({'message': 'Every span can be created'})
+
+
 def _submit_correction_create(db, slug, episode_id, data):
     """Handle a `create` correction: user marked a brand-new ad on an
     episode the detector missed. Writes a marker to episode_details and
@@ -784,21 +845,26 @@ def _submit_correction_create(db, slug, episode_id, data):
     reason = parsed['reason']
     scope = parsed['scope']
     category = parsed['category']
+    show_promo = parsed['show_promo']
 
     episode = db.get_episode(slug, episode_id)
     if not episode:
         return error_response('Episode not found', 404)
-    duration = episode.get('original_duration') or 0
-    if duration and end > duration + 1:
-        return error_response(
-            f'end ({end}) exceeds episode duration ({duration})', 400
-        )
+    show_rows = podcast_show_rows(db, slug) if show_promo else []
+    covered = covered_show_reads(canonicalize_for_dedupe(text_template), show_rows)
+    problem = _create_refusal(db, episode, parsed, show_rows, covered)
+    if problem:
+        return error_response(problem, 400)
 
-    sponsor_id = get_or_create_known_sponsor(db, sponsor_text)
-    if sponsor_id is None:
-        return error_response('Invalid sponsor name', 400)
-    sponsor_row = db.get_known_sponsor_by_id(sponsor_id)
-    canonical_sponsor_name = sponsor_row['name'] if sponsor_row else sponsor_text
+    if show_promo:
+        sponsor_id = None
+        canonical_sponsor_name = None
+    else:
+        sponsor_id = get_or_create_known_sponsor(db, sponsor_text)
+        if sponsor_id is None:
+            return error_response('Invalid sponsor name', 400)
+        sponsor_row = db.get_known_sponsor_by_id(sponsor_id)
+        canonical_sponsor_name = sponsor_row['name'] if sponsor_row else sponsor_text
 
     markers = _insert_manual_marker(
         episode, start, end, canonical_sponsor_name, reason,
@@ -811,7 +877,14 @@ def _submit_correction_create(db, slug, episode_id, data):
 
     segments = split_template_text(text_template)
 
-    if len(segments) == 1:
+    if show_promo:
+        new_pattern_id = TextPatternMatcher(db=db).create_show_promo_pattern_from_ad(
+            segments=[], start=start, end=end, category=category,
+            podcast_id=podcast_id_str, episode_id=episode_id, ad_text=text_template,
+            on_created=lambda pid: _fingerprint_show_read(db, slug, episode_id, pid, start, end),
+            rows=show_rows, covered=covered)
+        pattern_ids = [new_pattern_id] if new_pattern_id else []
+    elif len(segments) == 1:
         # Single-segment path is byte-identical to pre-#563 behavior: manual
         # patterns were born with empty variant arrays, giving them worse
         # boundary placement than auto-created ones; derive intro/outro up
@@ -864,7 +937,7 @@ def _submit_correction_create(db, slug, episode_id, data):
 
     logger.info(
         f"CORRECTION: type=create, episode={slug}/{episode_id}, "
-        f"pattern_id={new_pattern_id}, sponsor='{canonical_sponsor_name}', "
+        f"pattern_id={new_pattern_id}, sponsor={canonical_sponsor_name!r}, "
         f"start={start}, end={end}, scope={scope}"
     )
     return json_response({
@@ -1012,6 +1085,25 @@ def _modal_sponsor(data):
     return sponsor.strip() or None, None
 
 
+def show_read_sponsor(sponsor, slug):
+    """The sponsor of a show-category read: a show name or segment label in the sponsor
+    slot is none, so it does not block a show pattern."""
+    return None if sponsor and sanitize_sponsor_label(sponsor, show_name=slug) is None else sponsor
+
+
+def confirm_teaches_show(db, slug, marker, text, *, rows, bounds=None) -> bool:
+    """Whether confirming a held marker as is learns a new show read. The confirm's own
+    rules: the marker's sponsor and category, the same text and span, an existing pattern
+    for that text, the floors and the reuse of a learned read. Drives teachesShow."""
+    category = marker.get('category')
+    if (not is_show_promo_candidate(show_read_sponsor(marker.get('sponsor'), slug), category)
+            or len(text) < 50 or db.find_pattern_by_text(text, slug)):
+        return False
+    problem, reused = show_read_verdict(db, category, marker['end'] - marker['start'], text,
+                                        rows, bounds=bounds)
+    return problem is None and reused is None
+
+
 def _resolve_or_create_pattern_from_text(
     db, pattern_service, slug, episode_id, ad_text, original_ad, *, label,
     sponsor_override=None, category=None,
@@ -1048,11 +1140,35 @@ def _resolve_or_create_pattern_from_text(
         return pid, [pid]
 
     sponsor = sponsor_override or original_ad.get('sponsor')
-    if not sponsor and label == 'confirmed':
-        reason = original_ad.get('reason', '')
-        sponsor = extract_sponsor_from_text(reason)
-    if not sponsor:
-        sponsor = extract_sponsor_from_text(ad_text)
+    # A brand scraped from a show read's prose ("the app you're listening on") is no advertiser.
+    if not is_show_promo_category(category):
+        if not sponsor and label == 'confirmed':
+            sponsor = extract_sponsor_from_text(original_ad.get('reason', ''))
+        if not sponsor:
+            sponsor = extract_sponsor_from_text(ad_text)
+    else:
+        sponsor = show_read_sponsor(sponsor, slug)
+
+    if is_show_promo_candidate(sponsor, category):
+        # One pattern for the whole read: there is no brand to split between.
+        start = float(original_ad.get('start') or 0)
+        end = float(original_ad.get('end') or 0)
+        new_pattern_id = TextPatternMatcher(db=db).create_show_promo_pattern_from_ad(
+            segments=[], start=start, end=end, category=category,
+            podcast_id=podcast_id_str, episode_id=episode_id, ad_text=ad_text,
+            on_created=lambda pid: _fingerprint_show_read(db, slug, episode_id, pid, start, end),
+        )
+        if not new_pattern_id:
+            logger.info(
+                f"No {category} pattern created for {label} ad in {slug}/{episode_id}: "
+                f"the span did not pass the learning gates (see warning above)"
+            )
+            return None, []
+        logger.info(
+            f"Created new {category} pattern {new_pattern_id} (no sponsor) from "
+            f"{label} ad in {slug}/{episode_id}"
+        )
+        return new_pattern_id, [new_pattern_id]
 
     if not sponsor:
         logger.info(
@@ -1208,12 +1324,18 @@ def _handle_confirm_correction(
         if transcript:
             ad_text = extract_transcript_segment(transcript, eff_start, eff_end)
             if ad_text and len(ad_text) >= 50:
+                marker = _reviewed_marker(db, slug, episode_id, original_start, original_end)
+                category = marker.get('category') if marker.get('category') in SEGMENT_CATEGORIES else None
+                # The floors and stored duration describe the text learned, not the detection.
+                learned = {**original_ad, 'start': eff_start, 'end': eff_end}
+                if is_show_promo_category(category) and not learned.get('sponsor'):
+                    # The marker's sponsor, as confirm_teaches_show judges it.
+                    learned['sponsor'] = marker.get('sponsor')
                 pattern_id, _ = _resolve_or_create_pattern_from_text(
-                    db, pattern_service, slug, episode_id, ad_text,
-                    original_ad, label='confirmed',
+                    db, pattern_service, slug, episode_id, ad_text, learned,
+                    label='confirmed',
                     sponsor_override=sponsor_override,
-                    category=_reviewed_marker_category(
-                        db, slug, episode_id, original_start, original_end),
+                    category=category,
                 )
 
     podcast_id = (podcast or db.get_podcast_by_slug(slug))['id']
@@ -1240,6 +1362,24 @@ def _handle_confirm_correction(
     )
 
     return json_response({'message': 'Correction recorded', 'pattern_id': pattern_id})
+
+
+# Corrections in which a user confirmed a pattern; confirmation_count also counts automatic matches.
+_USER_CONFIRM_CORRECTIONS = ('confirm', 'boundary_adjustment', 'create')
+
+
+def _disable_rejected_show_pattern(db, pattern, false_positives):
+    """Disable a show pattern rejected at least as often as a user confirmed it (the cleanup
+    high-false-positive rule): no reviewer sits behind its matches."""
+    if not is_show_promo_pattern(pattern) or not pattern.get('is_active'):
+        return
+    confirmations = db.count_pattern_corrections(pattern['id'], _USER_CONFIRM_CORRECTIONS)
+    if not is_high_false_positive(false_positives, confirmations):
+        return
+    reason = (f"{false_positives} false positive{'s' * (false_positives != 1)} against "
+              f"{confirmations} user confirmation{'s' * (confirmations != 1)}")
+    db.update_ad_pattern(pattern['id'], is_active=0, disabled_reason=reason)
+    logger.info(f"Disabled show pattern {pattern['id']}: {reason}")
 
 
 def _handle_reject_correction(db, slug, episode_id, original_ad, addressing_mode=None):
@@ -1281,12 +1421,17 @@ def _handle_reject_correction(db, slug, episode_id, original_ad, addressing_mode
     text_snippet = (None if source_hold_reason in SNIPPET_EXCLUDED_HOLD_REASONS
                     else rejected_text)
 
-    if pattern_id:
-        pattern = db.get_ad_pattern_by_id(pattern_id)
-        if pattern:
+    target = matched_marker or (find_marker_in_list(markers, original_start, original_end, 0.5)
+                                if markers else None)
+    absorbed = [pid for pid in (target or {}).get('absorbed_show_pattern_ids') or []
+                if pid != pattern_id]
+    for pid in ([pattern_id] if pattern_id else []) + absorbed:
+        pattern = db.get_ad_pattern_by_id(pid)
+        if pattern and (pid == pattern_id or is_show_promo_pattern(pattern)):
             new_count = pattern.get('false_positive_count', 0) + 1
-            db.update_ad_pattern(pattern_id, false_positive_count=new_count)
-            logger.info(f"Incremented false_positive_count to {new_count} for pattern {pattern_id}")
+            db.update_ad_pattern(pid, false_positive_count=new_count)
+            logger.info(f"Incremented false_positive_count to {new_count} for pattern {pid}")
+            _disable_rejected_show_pattern(db, pattern, new_count)
 
     deleted = db.delete_conflicting_corrections(db.get_podcast_by_slug(slug)['id'], episode_id, 'false_positive', original_start, original_end)
     if deleted:
@@ -1330,12 +1475,16 @@ def _load_markers(db, slug, episode_id):
     return _load_episode_markers(db, slug, episode_id)[1]
 
 
+def _reviewed_marker(db, slug, episode_id, start, end):
+    """The stored marker a confirm or adjust was made on, or {}."""
+    markers = _load_markers(db, slug, episode_id)
+    return (find_marker_in_list(markers, start, end) if markers else None) or {}
+
+
 def _reviewed_marker_category(db, slug, episode_id, start, end):
     """Segment category of the marker a confirm or adjust was made on, or
     None when no stored marker matches (None stores NULL, read as sponsor)."""
-    markers = _load_markers(db, slug, episode_id)
-    marker = find_marker_in_list(markers, start, end) if markers else None
-    category = (marker or {}).get('category')
+    category = _reviewed_marker(db, slug, episode_id, start, end).get('category')
     return category if category in SEGMENT_CATEGORIES else None
 
 
@@ -1463,6 +1612,36 @@ def _unanchored_trim_bounds(transcript, original_start, original_end,
     return unanchored
 
 
+def run_after_response(fn, *args):
+    """Run fn(*args) on a daemon thread so the request does not wait for it."""
+    threading.Thread(target=fn, args=args, name='show-read-fingerprint', daemon=True).start()
+
+
+def _fingerprint_show_read(db, slug, episode_id, pattern_id, start, end):
+    """(Re)fingerprint a show read in the background from the episode's retained original
+    audio, since the processed file has the read cut out. Without it the read stays text-only."""
+    run_after_response(_store_show_read_fingerprint, db, slug, episode_id, pattern_id, start, end)
+
+
+def _store_show_read_fingerprint(db, slug, episode_id, pattern_id, start, end):
+    """Never raises: a read whose audio cannot be fingerprinted stays text-only."""
+    try:
+        db.delete_audio_fingerprint(pattern_id)
+        episode = db.get_episode(slug, episode_id) if slug and episode_id else None
+        path = (get_storage().get_original_path(slug, episode_id)
+                if episode and episode.get('original_file') else None)
+        if path is None or not path.exists():
+            logger.info(f"Show pattern {pattern_id} is text-only: no retained original audio "
+                        f"for {slug}/{episode_id}")
+            return
+        if AudioFingerprinter(db).store_fingerprint(pattern_id=pattern_id, audio_path=str(path),
+                                                     start=start, end=end):
+            return
+    except Exception as e:
+        logger.debug(f"Fingerprinting show pattern {pattern_id} failed: {e}")
+    logger.info(f"Show pattern {pattern_id} is text-only: its audio could not be fingerprinted")
+
+
 def _maybe_rewrite_pattern_from_adjustment(
     db, pattern_service, pattern_id, transcript,
     original_start, original_end, adjusted_start, adjusted_end,
@@ -1554,7 +1733,8 @@ def _handle_adjust_correction(db, pattern_service, slug, episode_id, original_ad
     elif adjusted_text and len(adjusted_text) >= 50:
         pattern_id, _ = _resolve_or_create_pattern_from_text(
             db, pattern_service, slug, episode_id, adjusted_text,
-            original_ad, label='adjusted',
+            # As in confirm: the learned text's bounds, not the detection's.
+            {**original_ad, 'start': adjusted_start, 'end': adjusted_end}, label='adjusted',
             sponsor_override=sponsor_override,
             category=_reviewed_marker_category(
                 db, slug, episode_id, original_start, original_end),
@@ -1612,6 +1792,8 @@ def submit_correction(slug, episode_id):
     # 'create' marks a brand-new ad on an episode the LLM missed. Boundaries
     # and metadata are top-level, not under `original_ad`. Branch out early
     # so the existing review-flow validation below stays simple.
+    if correction_type == 'create' and isinstance(data.get('check_runs'), list):
+        return _check_create_runs(db, slug, episode_id, data)
     if correction_type == 'create':
         response = _submit_correction_create(db, slug, episode_id, data)
         if getattr(response, 'status_code', 500) < 400:

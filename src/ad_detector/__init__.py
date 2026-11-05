@@ -11,7 +11,7 @@ import random
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from audio_enforcer import AudioEnforcer
@@ -41,11 +41,13 @@ from utils.markers import (
     carve_fragment,
     dai_probe_window,
     estimated_text_bounds,
+    is_lone_show_read,
     finite_number,
     inherit_edge,
     invalidate_word_timed_edges,
     learning_bounds,
     merge_runs,
+    mark_distinct_merge,
     note_fold,
     recorded_member_spans,
     subtract_spans,
@@ -103,7 +105,7 @@ from text_pattern_matcher import is_defined_pattern
 from text_recurrence import format_recurrence_hint
 from utils.constants import (
     INVALID_SPONSOR_VALUES,
-    KNOWN_SHORT_BRANDS, canonical_sponsor, is_brand_token,
+    KNOWN_SHORT_BRANDS, canonical_sponsor, is_brand_token, is_show_promo_pattern,
     LEARNING_MIN_CONFIDENCE, LEARNING_MIN_CONFIDENCE_LONG,
     LEARNING_LONG_DURATION_THRESHOLD, LEARNING_MIN_PATTERN_DURATION,
     mentions_advertising,
@@ -2475,6 +2477,12 @@ class AdDetector:
                 logger.info(f"[{slug}:{episode_id}] Stage 1: Audio fingerprint matching")
                 fp_matches = self.audio_fingerprinter.find_matches(audio_path, cancel_event=cancel_event)
 
+                # A match of a show read of this podcast is a show read, as its text match
+                # would be; a match elsewhere is an ordinary one the reviewer checks.
+                show_reads = set()
+                if fp_matches and podcast_id and self.db:
+                    show_reads = {p['id'] for p in self.db.get_ad_patterns(podcast_id=podcast_id)
+                                  if is_show_promo_pattern(p)}
                 fp_added = 0
                 for match in fp_matches:
                     # Skip if this region was previously marked as false positive
@@ -2482,6 +2490,8 @@ class AdDetector:
                         logger.debug(f"[{slug}:{episode_id}] Skipping fingerprint match {match.start:.1f}s-{match.end:.1f}s (false positive)")
                         continue
 
+                    if match.pattern_id in show_reads:
+                        match = replace(match, show_promo=True)
                     self._add_pattern_match(
                         match, 'fingerprint', 'fingerprint',
                         all_ads, pattern_matched_regions, episode_id,
@@ -2837,6 +2847,8 @@ class AdDetector:
             # getattr: FingerprintMatch has no 'defined' field (audio stage
             # predates the trust-tier split); treat it as not tier-1.
             'pattern_defined': getattr(match, 'defined', False),
+            # A learned show read in its own podcast skips the reviewer.
+            'show_promo': bool(getattr(match, 'show_promo', False)),
             'span_estimated': span_estimated,
             'text_start': getattr(match, 'text_start', None),
             'text_end': getattr(match, 'text_end', None),
@@ -2845,6 +2857,9 @@ class AdDetector:
         if (detection_stage == 'text_pattern' and span_estimated
                 and not getattr(match, 'defined', False)):
             entry['has_estimated_pattern_member'] = True
+        if entry['show_promo'] and getattr(match, 'absorbed_ids', None):
+            # A reject of this marker counts against every show read folded into it.
+            entry['absorbed_show_pattern_ids'] = list(match.absorbed_ids)
         if detection_stage == 'fingerprint':
             entry['fingerprint_match_start'] = match.start
             entry['fingerprint_match_end'] = match.end
@@ -3340,6 +3355,12 @@ class AdDetector:
                         and current['start'] >= last['end']):
                     merged.append(_with_category_span(current.copy()))
                     continue
+                # Learned show reads the matcher left apart stay apart: each is
+                # bounded to its own read, and a fold could outgrow both caps.
+                if (is_lone_show_read(last) and is_lone_show_read(current)
+                        and current['start'] >= last['end']):
+                    merged.append(_with_category_span(current.copy()))
+                    continue
                 # A held transcript gap folds only into a detection that releases it.
                 td_last = bool(last.get(TRANSCRIPT_DIFF_FLAG))
                 release_transcript = td_last != bool(current.get(TRANSCRIPT_DIFF_FLAG))
@@ -3349,7 +3370,12 @@ class AdDetector:
                                           _corroborating_stages(other)):
                         merged.append(_with_category_span(current.copy()))
                         continue
-                note_fold(last, current)
+                if (is_lone_show_read(last) and is_lone_show_read(current)
+                        and current.get('pattern_id') != last.get('pattern_id')):
+                    # Two learned reads in one span: the reviewer checks it.
+                    mark_distinct_merge(last, current)
+                else:
+                    note_fold(last, current)
                 # The label goes to the member classifying the most audio,
                 # ties to the incumbent. A member naming nothing, or naming
                 # something outside the vocabulary, displaces nothing.

@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from config import CORRECTION_ORIGIN_USER
+from utils.constants import NON_SPONSOR_PATTERN_CATEGORIES, SHOW_PROMO_CREATED_BY
 from utils.text import extract_text_in_range
 from utils.time import ISO_FORMAT, utc_now
 
@@ -323,13 +324,17 @@ class MaintenanceMixin:
 
         # Find duplicates - patterns with same text_template and podcast_id
         # This includes patterns with same text but different sponsors
-        cursor = conn.execute('''
+        # A learned show read (sponsorless by design) is never merged with another kind.
+        show_categories = ','.join('?' * len(NON_SPONSOR_PATTERN_CATEGORIES))
+        cursor = conn.execute(f'''
             SELECT text_template, podcast_id, GROUP_CONCAT(id) as all_ids
             FROM ad_patterns
             WHERE text_template IS NOT NULL
-            GROUP BY text_template, podcast_id
+            GROUP BY text_template, podcast_id,
+                     COALESCE(created_by = ? AND scope = 'podcast' AND sponsor_id IS NULL
+                              AND category IN ({show_categories}), 0)
             HAVING COUNT(*) > 1
-        ''')
+        ''', (SHOW_PROMO_CREATED_BY, *NON_SPONSOR_PATTERN_CATEGORIES))  # noqa: S608
         duplicates = cursor.fetchall()
 
         removed_count = 0

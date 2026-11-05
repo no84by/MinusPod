@@ -17,15 +17,17 @@ from config import (
     PROMOTION_SIMILARITY_THRESHOLD,
     SPONSOR_GLOBAL_THRESHOLD
 )
-from text_pattern_matcher import TextPatternMatcher
+from text_pattern_matcher import TextPatternMatcher, get_pattern_duration_bounds
 from pattern_variants import merge_variants
 from utils.constants import (
     canonical_sponsor,
+    is_show_promo_pattern,
     is_sponsor_reasoning_rationale,
     LEARNING_MIN_CONFIDENCE,
     LEARNING_MIN_CONFIDENCE_LONG,
     LEARNING_LONG_DURATION_THRESHOLD,
     sanitize_sponsor_label,
+    show_promo_floor_problem,
 )
 from utils.text import extract_text_from_segments
 from utils.time import parse_iso_utc
@@ -992,6 +994,7 @@ class PatternService:
         original_end: float,
         new_start: float,
         new_end: float,
+        on_show_read_trimmed=None,
     ) -> bool:
         """Trim a pattern's text_template by the slice that fell outside the new bounds.
 
@@ -1008,6 +1011,8 @@ class PatternService:
 
         Community patterns are never auto-rewritten by this method.
         Returns True when the pattern was actually changed; False otherwise.
+        A show read's stored duration follows the span its template now covers (a slice
+        that did not splice leaves its edge), and on_show_read_trimmed(start, end) gets it.
         """
         from utils.text import extract_text_in_range
 
@@ -1050,6 +1055,19 @@ class PatternService:
             )
             return False
 
+        show_promo = is_show_promo_pattern(pattern)
+        span_start = new_start if head_applied else original_start
+        span_end = new_end if tail_applied else original_end
+        if show_promo:
+            # A trim may not take a show read under the floors it was learned with.
+            min_s, max_s = get_pattern_duration_bounds(self.db)
+            problem = show_promo_floor_problem(
+                pattern['category'], span_end - span_start, len(new_template), min_s, max_s)
+            if problem:
+                logger.info(f"rewrite_pattern_from_bounds: show pattern {pattern_id} "
+                            f"left unchanged, trimmed read fails its floor: {problem}")
+                return False
+
         try:
             intro_variants = json.loads(pattern.get('intro_variants') or '[]') or []
         except (TypeError, ValueError):
@@ -1067,11 +1085,15 @@ class PatternService:
         if tail_applied and tail_trim:
             outro_variants = [_splice_suffix(v, tail_trim)[0] for v in outro_variants]
 
+        # A show read's stored duration bounds its matches, so it follows the trim.
+        duration = ({'avg_duration': span_end - span_start, 'duration_samples': 1}
+                    if show_promo else {})
         self.db.update_ad_pattern(
             pattern_id,
             text_template=new_template,
             intro_variants=intro_variants,
             outro_variants=outro_variants,
+            **duration,
         )
         logger.info(
             f"rewrite_pattern_from_bounds: pattern {pattern_id} trimmed "
@@ -1081,6 +1103,8 @@ class PatternService:
         )
         # Invalidate the cached matcher so it reloads on next match call.
         self._text_pattern_matcher = None
+        if show_promo and on_show_read_trimmed:
+            on_show_read_trimmed(span_start, span_end)
         return True
 
     def import_community_pattern(self, data: dict) -> int:

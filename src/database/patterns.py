@@ -512,6 +512,14 @@ class PatternMixin:
 
         return [dict(row) for row in cursor.fetchall()]
 
+    def count_pattern_corrections(self, pattern_id: int, correction_types) -> int:
+        """Number of a pattern's corrections of the given types."""
+        placeholders = ','.join('?' * len(correction_types))
+        return self.get_connection().execute(
+            f"SELECT COUNT(*) FROM pattern_corrections WHERE pattern_id = ? "  # noqa: S608
+            f"AND correction_type IN ({placeholders})",
+            (pattern_id, *correction_types)).fetchone()[0]
+
     def get_unresolved_corrections(self, limit: int = 200) -> dict:
         """List legacy corrections whose podcast cannot be inferred safely."""
         conn = self.get_connection()

@@ -47,6 +47,7 @@ from utils.markers import (
     drop_stale_reviewer_locks,
     find_marker_in_list,
     finite_number,
+    is_lone_show_read,
     inherit_edge,
     invalidate_tail_provenance,
     invalidate_quote_alignment,
@@ -2049,6 +2050,11 @@ class AdValidator:
                     or current.get('_pre_dai_restore_confirmed_correction') is not None
                     or bool(last.get('_matches_false_positive_correction'))
                     != bool(current.get('_matches_false_positive_correction'))):
+                merged.append(current.copy())
+                continue
+
+            # Two learned show reads stay two markers (see is_lone_show_read).
+            if gap >= 0 and is_lone_show_read(last) and is_lone_show_read(current):
                 merged.append(current.copy())
                 continue
 
