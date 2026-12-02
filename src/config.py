@@ -2260,6 +2260,10 @@ STAGE_TUNABLE_DEFAULTS = {
     # detection window geometry (global, not per-stage)
     'window_size_seconds': WINDOW_SIZE_SECONDS,
     'window_overlap_seconds': WINDOW_OVERLAP_SECONDS,
+    # precise_cut_edges only: a pause near a cut edge is a run this many dB under the local
+    # speech level, and a join with no replacement clip crossfades over this many ms (0 = cut).
+    'cut_edge_pause_drop_db': 15.0,
+    'cut_edge_crossfade_ms': 40.0,
 }
 
 STAGE_TUNABLE_ENV_VARS = {key: key.upper() for key in STAGE_TUNABLE_DEFAULTS}
@@ -2302,6 +2306,8 @@ STAGE_TUNABLE_RANGES = {
     # envelope the resolver checks against.
     'window_size_seconds': (120, 10800),
     'window_overlap_seconds': (0, 1770),
+    'cut_edge_pause_drop_db': (6.0, 40.0),
+    'cut_edge_crossfade_ms': (0.0, 200.0),
 }
 
 STAGE_TUNABLE_REASONING_LEVELS = {"none", "low", "medium", "high"}
@@ -2326,7 +2332,7 @@ def _coerce_tunable(key: str, raw: Any, source_label: str) -> Any | None:
         return None
 
     range_ = STAGE_TUNABLE_RANGES.get(key)
-    if key.endswith('_temperature'):
+    if key.endswith('_temperature') or isinstance(STAGE_TUNABLE_DEFAULTS.get(key), float):
         try:
             v: Any = float(raw_str)
         except ValueError:
@@ -2453,6 +2459,8 @@ STAGE_TUNABLE_PAYLOAD_KEYS = (
     ('ollamaNumCtx',                   'ollama_num_ctx',                  'ollama_ctx'),
     ('windowSizeSeconds',              'window_size_seconds',             'int'),
     ('windowOverlapSeconds',           'window_overlap_seconds',          'int'),
+    ('cutEdgePauseDropDb',             'cut_edge_pause_drop_db',          'float'),
+    ('cutEdgeCrossfadeMs',             'cut_edge_crossfade_ms',           'float'),
 )
 
 
@@ -2466,6 +2474,18 @@ def resolve_held_widen_seconds(db) -> float:
     except Exception:
         return 0.0
     return value if 0.0 <= value <= HELD_WIDEN_MAX_SECONDS else 0.0
+
+
+def resolve_cut_edge_pause_drop_db(settings: dict | None = None) -> float:
+    """dB under the local speech level that makes a pause for the cut-edge word snap."""
+    return float(get_stage_tunable('cut_edge_pause_drop_db', settings=settings))
+
+
+def resolve_edge_crossfade_s(db) -> float:
+    """Crossfade (s) at a join with no replacement clip: the tunable with precise_cut_edges on, else 0."""
+    if not resolve_precise_cut_edges(db):
+        return 0.0
+    return float(get_stage_tunable('cut_edge_crossfade_ms')) / 1000.0
 
 
 def resolve_chapter_geometry(settings: dict | None = None):
