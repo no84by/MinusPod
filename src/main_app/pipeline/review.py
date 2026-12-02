@@ -60,7 +60,8 @@ def _build_episode_meta(slug, episode_id, podcast_id, podcast_name,
                         episode_title, podcast_description, episode_description,
                         audio_analysis=None, effective_category_actions=None,
                         hard_barriers=None, min_cut_confidence=None,
-                        protected_spans=None, detection_notes=None):
+                        protected_spans=None, detection_notes=None,
+                        marker_spans=None):
     return {
         'podcast_name': podcast_name,
         'episode_title': episode_title,
@@ -84,6 +85,7 @@ def _build_episode_meta(slug, episode_id, podcast_id, podcast_name,
         # Labelled keeps and user rejections the reviewer prompt lists as hard limits.
         'protected_spans': protected_spans,
         'snip_short_asks': _snip_short_asks(slug),
+        'marker_spans': marker_spans,
     }
 
 
@@ -828,6 +830,8 @@ def _run_ad_reviewer(slug, episode_id, podcast_id, ads_to_remove,
         min_cut_confidence=min_cut_confidence,
         protected_spans=_labelled_protected_spans(keep_ads, user_rejects),
         detection_notes=detection_notes,
+        marker_spans=[(m['start'], m['end']) for m in all_ads_with_validation
+                      if m.get('start') is not None and m.get('end') is not None],
     )
     result = reviewer.review(
         accepted_ads=ads_to_remove,

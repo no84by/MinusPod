@@ -32,6 +32,8 @@ interface GlobalDefaultsSectionProps {
   onFeedItunesBlockChange: (enabled: boolean) => void;
   requireManualApprovalDefault: boolean;
   onRequireManualApprovalDefaultChange: (enabled: boolean) => void;
+  preciseCutEdges: boolean;
+  onPreciseCutEdgesChange: (enabled: boolean) => void;
   heldWidenSeconds: number;
   onHeldWidenSecondsChange: (value: number) => void;
   lowAdYieldAction: LowAdYieldAction;
@@ -71,6 +73,8 @@ function GlobalDefaultsSection({
   onOnlyExposeProcessedDefaultChange,
   requireManualApprovalDefault,
   onRequireManualApprovalDefaultChange,
+  preciseCutEdges,
+  onPreciseCutEdgesChange,
   heldWidenSeconds,
   onHeldWidenSecondsChange,
   lowAdYieldAction,
@@ -407,6 +411,25 @@ function GlobalDefaultsSection({
           </label>
           <p className="mt-2 text-sm text-muted-foreground">
             New episodes stay out of the served feed until you approve them on the episode page or the Queue's Episode review tab. A recut approves the episode. Per-feed override is available on each feed's settings.
+          </p>
+        </div>
+
+        {/* Precise cut edges */}
+        <div className="pt-4 border-t border-border">
+          <label className="flex items-center gap-3 cursor-pointer">
+            <ToggleSwitch
+              checked={preciseCutEdges}
+              onChange={onPreciseCutEdgesChange}
+              ariaLabel="Precise cut edges"
+            />
+            <span className="text-sm font-medium text-foreground">
+              Precise cut edges
+            </span>
+          </label>
+          <p className="mt-2 text-sm text-muted-foreground">
+            Off by default. Turn it on and each cut lands in the pause beside a word, near-empty
+            transcript lines are re-decoded, and the fade to the pause is shortened. Applies to all
+            feeds and costs extra audio reads and reviewer tokens.
           </p>
         </div>
 

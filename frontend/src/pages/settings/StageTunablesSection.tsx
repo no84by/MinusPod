@@ -689,7 +689,6 @@ function StageTunablesSection({
           defaultValue={parallelWindowsDefault}
           setField={setField}
         />
-
         <div className="pt-2 flex items-center">
           <DemoDisabled>
             <button

@@ -1,4 +1,5 @@
 """Opt-in LLM ad reviewer."""
+import json
 import logging
 import math
 import re
@@ -34,6 +35,7 @@ from config import (
     MIN_CUT_CONFIDENCE,
     resolve_max_boundary_shift,
 )
+from roll_detector import show_start_line
 from audio_enforcer import content_anchors
 from ad_detector.boundaries import timed_line_segments
 from ad_detector.cue_boundary_snap import (
@@ -1736,7 +1738,8 @@ class AdReviewer:
             credential_slot=credential_slot,
             stage_tunable_prefix='reviewer',
             response_format=schema_format_for(
-                model, 'ad_review', AD_REVIEW_JSON_SCHEMA,
+                model, 'ad_review',
+                AD_REVIEW_JSON_SCHEMA,
                 'Review verdicts for the candidate ad.', provider=provider),
         )
         latency_ms = int((time.monotonic() - t0) * 1000)
@@ -1912,6 +1915,7 @@ class AdReviewer:
                     ("end", end_keys, new_end, clamped_end))
                 if _first_num(kept, keys, None) is not None
                 and _edge_matches(clamped, proposed))
+            locked_edges = tuple(dict.fromkeys(locked_edges))
             updated = _adjusted_ad_copy(
                 ad, clamped_start, clamped_end, original_start, original_end,
                 reason, confidence, model, locked_edges)

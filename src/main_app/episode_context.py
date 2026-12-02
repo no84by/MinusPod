@@ -24,3 +24,4 @@ class EpisodeContext:
     detection_notes: str | None = None
     episode_description: str | None = None
     podcast_tags: set[str] | None = None
+    precise_cut_edges: bool = False

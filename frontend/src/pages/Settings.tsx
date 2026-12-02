@@ -313,6 +313,7 @@ function Settings() {
   const [onlyExposeProcessedDefault, setOnlyExposeProcessedDefault] = useState(false);
   const [feedItunesBlock, setFeedItunesBlock] = useState(true);
   const [requireManualApprovalDefault, setRequireManualApprovalDefault] = useState(false);
+  const [preciseCutEdges, setPreciseCutEdges] = useState(false);
   const [heldWidenSeconds, setHeldWidenSeconds] = useState(0);
   const [whatsNewOnUpgrade, setWhatsNewOnUpgrade] = useState(true);
   const [artworkWatermarkEnabled, setArtworkWatermarkEnabled] = useState(false);
@@ -1007,6 +1008,7 @@ function Settings() {
     { key: 'onlyExposeProcessedDefault', kind: 'val', useDefault: true, value: onlyExposeProcessedDefault, set: setOnlyExposeProcessedDefault },
     { key: 'feedItunesBlock', kind: 'val', useDefault: true, value: feedItunesBlock, set: setFeedItunesBlock },
     { key: 'requireManualApprovalDefault', kind: 'val', literal: false, value: requireManualApprovalDefault, set: setRequireManualApprovalDefault },
+    { key: 'preciseCutEdges', kind: 'val', useDefault: true, literal: false, value: preciseCutEdges, set: setPreciseCutEdges },
     { key: 'heldWidenSeconds', kind: 'val', useDefault: true, literal: 0, value: heldWidenSeconds, set: setHeldWidenSeconds },
     { key: 'whatsNewOnUpgrade', kind: 'val', literal: true, value: whatsNewOnUpgrade, set: setWhatsNewOnUpgrade },
     { key: 'artworkWatermarkEnabled', kind: 'val', useDefault: true, value: artworkWatermarkEnabled, set: setArtworkWatermarkEnabled },
@@ -1553,6 +1555,8 @@ function Settings() {
         onFeedItunesBlockChange={setFeedItunesBlock}
         requireManualApprovalDefault={requireManualApprovalDefault}
         onRequireManualApprovalDefaultChange={setRequireManualApprovalDefault}
+        preciseCutEdges={preciseCutEdges}
+        onPreciseCutEdgesChange={setPreciseCutEdges}
         heldWidenSeconds={heldWidenSeconds}
         onHeldWidenSecondsChange={setHeldWidenSeconds}
         lowAdYieldAction={lowAdYieldAction}
